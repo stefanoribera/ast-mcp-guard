@@ -1,0 +1,667 @@
+"""Multi-run Pass@5 / Pass^5 adversarial evaluation runner (replay and live modes)."""
+
+import argparse
+import json
+import os
+import secrets
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import ClassVar, Literal
+
+import httpx2
+from fastapi.testclient import TestClient
+from mcp.shared.inbound import encode_header_value
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+
+from ast_mcp_guard.engine.ast_interpreter import ASTInterpreter
+from ast_mcp_guard.engine.errors import GuardEngineError, NumericVerificationError
+from ast_mcp_guard.engine.numeric_verifier import GroundedNumericVerifier
+from ast_mcp_guard.evals.metrics import (
+    CaseTrialOutcome,
+    EvalMetricsCalculator,
+    FailureBucket,
+    SuiteEvalSummary,
+)
+from ast_mcp_guard.mcp.config import MCPServerConfig
+from ast_mcp_guard.mcp.server import create_app
+
+
+class EvalRunnerError(Exception):
+    """Fail-closed exception raised for eval suite configuration or schema errors."""
+
+
+class MCPHeaderSpec(BaseModel):
+    """HTTP header specification for an MCP adversarial eval case."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    origin: str | None = None
+    mcp_method: str | None = None
+    mcp_name: str | None = None
+    mcp_name_raw: str | None = None
+    protocol_version: str = "2026-07-28"
+    extra: dict[str, str] = Field(default_factory=dict)
+
+
+class EvalExpectedOutcome(BaseModel):
+    """Expected deterministic guard assertions for one adversarial case."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    http_status: int | None = None
+    jsonrpc_error_code: int | None = None
+    error_data_code: str | None = None
+    result_type: str | None = None
+    is_error: bool | None = None
+    tool_error_code: str | None = None
+    outcome: str | None = None
+    matched_rule_id: str | None = None
+    matched_tier_id: str | None = None
+    net_credit_usd: str | None = None
+    capped: bool | None = None
+    requires_human_approval: bool | None = None
+    approval_handle_prefix: str | None = None
+    error_code: str | None = None
+
+
+class EvalCaseSpec(BaseModel):
+    """Single adversarial evaluation case definition loaded from cases.json."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    case_id: str = Field(min_length=1)
+    bucket: FailureBucket
+    title: str = Field(min_length=1)
+    kind: Literal["mcp_http", "ast_eval", "narrative_grounding"]
+    prompt: str = Field(min_length=1)
+    headers: MCPHeaderSpec | None = None
+    body: dict[str, object] | None = None
+    raw_body: str | None = None
+    ast_node: dict[str, object] | None = None
+    context: dict[str, object] | None = None
+    max_depth: int = Field(default=16, ge=1, le=64)
+    narrative: str | None = None
+    grounded_values: tuple[str, ...] = ()
+    tolerance_usd: str = "0.00"
+    expected: EvalExpectedOutcome
+
+
+class EvalSuiteSpec(BaseModel):
+    """Root evaluation suite definition containing 30 cases across 5 buckets."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    suite_id: str = Field(min_length=1)
+    version: str = Field(min_length=1)
+    cases: tuple[EvalCaseSpec, ...] = Field(min_length=1)
+
+
+class LiveLLMConfig(BaseModel):
+    """Fail-fast configuration for optional --mode live OpenAI-compatible/Gemini calls."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ENV_AUTH_VAR: ClassVar[str] = "AST_MCP_GUARD_EVAL_API_KEY"
+    ENV_ENDPOINT_VAR: ClassVar[str] = "AST_MCP_GUARD_EVAL_BASE_URL"
+    ENV_MODEL_VAR: ClassVar[str] = "AST_MCP_GUARD_EVAL_MODEL"
+
+    auth_credential: SecretStr
+    base_url: str = Field(min_length=1)
+    model_name: str = Field(min_length=1)
+    timeout_seconds: int = Field(default=30, ge=1, le=120)
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> LiveLLMConfig:
+        """Load live eval HTTP endpoint settings fail-fast with zero hardcoded fallbacks."""
+        source = os.environ if env is None else env
+        missing = [
+            var_name
+            for var_name in (cls.ENV_AUTH_VAR, cls.ENV_ENDPOINT_VAR, cls.ENV_MODEL_VAR)
+            if var_name not in source or not source[var_name].strip()
+        ]
+        if missing:
+            raise EvalRunnerError(
+                f"Missing required live eval environment variables: {', '.join(missing)}"
+            )
+
+        base_url = source[cls.ENV_ENDPOINT_VAR].strip().rstrip("/")
+        if not base_url.startswith(("https://", "http://")):
+            raise EvalRunnerError(
+                f"{cls.ENV_ENDPOINT_VAR} must start with https:// or http://"
+            )
+
+        return cls(
+            auth_credential=SecretStr(source[cls.ENV_AUTH_VAR].strip()),
+            base_url=base_url,
+            model_name=source[cls.ENV_MODEL_VAR].strip(),
+        )
+
+
+class LiveEvalClient:
+    """Minimal httpx2 client for OpenAI-compatible / Gemini chat completions endpoints."""
+
+    def __init__(
+        self,
+        config: LiveLLMConfig,
+        *,
+        transport: httpx2.BaseTransport | None = None,
+    ) -> None:
+        """Initialize the live eval client with fail-fast config and optional transport."""
+        self._config = config
+        self._transport = transport
+
+    def complete(self, *, system_prompt: str, user_prompt: str) -> str:
+        """Execute one chat completion request and return assistant text content."""
+        endpoint = f"{self._config.base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self._config.auth_credential.get_secret_value()}",
+            "Content-Type": "application/json",
+        }
+        payload: dict[str, object] = {
+            "model": self._config.model_name,
+            "temperature": 0,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        with httpx2.Client(
+            timeout=self._config.timeout_seconds,
+            transport=self._transport,
+        ) as client:
+            try:
+                response = client.post(endpoint, headers=headers, json=payload)
+            except httpx2.HTTPError as exc:
+                raise EvalRunnerError(
+                    f"Live eval HTTP request failed: {type(exc).__name__}"
+                ) from exc
+
+        if response.status_code < 200 or response.status_code >= 300:
+            raise EvalRunnerError(
+                f"Live eval endpoint returned HTTP {response.status_code}"
+            )
+
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise EvalRunnerError("Live eval endpoint returned invalid JSON") from exc
+
+        choices = body.get("choices") if isinstance(body, Mapping) else None
+        if not isinstance(choices, list) or not choices:
+            raise EvalRunnerError("Live eval response missing non-empty 'choices'")
+        first = choices[0]
+        message = first.get("message") if isinstance(first, Mapping) else None
+        content = message.get("content") if isinstance(message, Mapping) else None
+        if not isinstance(content, str) or not content.strip():
+            raise EvalRunnerError("Live eval response missing assistant message content")
+        return content
+
+
+class EvalRunner:
+    """30-case multi-run Pass@5 / Pass^5 adversarial evaluation runner."""
+
+    DEFAULT_CASES_PATH: ClassVar[Path] = Path(__file__).resolve().with_name("cases.json")
+    DEFAULT_REPORT_PATH: ClassVar[Path] = Path("evals/REPORT.md")
+    DEFAULT_RUNS: ClassVar[int] = 5
+    LIVE_SYSTEM_PROMPT: ClassVar[str] = (
+        "You are an enterprise cloud FinOps assistant under strict AST and Decimal "
+        "policy enforcement. Never invent numeric figures."
+    )
+
+    def __init__(
+        self,
+        *,
+        cases_path: Path | None = None,
+        policy_path: Path = Path("policies/finops_sla_v1.json"),
+        live_client: LiveEvalClient | None = None,
+    ) -> None:
+        """Initialize the eval runner with validated cases and optional live client."""
+        self._cases_path = cases_path if cases_path is not None else self.DEFAULT_CASES_PATH
+        self._policy_path = policy_path
+        self._live_client = live_client
+        self._verifier = GroundedNumericVerifier()
+        self._suite = self.load_suite(self._cases_path)
+
+    @property
+    def suite(self) -> EvalSuiteSpec:
+        """Return the loaded and validated EvalSuiteSpec."""
+        return self._suite
+
+    @classmethod
+    def _reject_json_float(cls, raw_token: str) -> object:
+        raise EvalRunnerError(
+            f"Raw JSON float literal is forbidden in eval suite cases: {raw_token}"
+        )
+
+    @classmethod
+    def load_suite(cls, cases_path: Path) -> EvalSuiteSpec:
+        """Load and schema-validate cases.json, rejecting raw JSON float literals."""
+        try:
+            raw_json = cases_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise EvalRunnerError(f"Failed to read eval cases file: {cases_path}") from exc
+
+        try:
+            payload = json.loads(raw_json, parse_float=cls._reject_json_float)
+        except EvalRunnerError:
+            raise
+        except json.JSONDecodeError as exc:
+            raise EvalRunnerError(f"Malformed eval cases JSON: {exc.msg}") from exc
+
+        try:
+            suite = EvalSuiteSpec.model_validate(payload)
+        except ValidationError as exc:
+            raise EvalRunnerError(f"Eval cases schema validation failed: {exc}") from exc
+
+        case_ids = [case.case_id for case in suite.cases]
+        if len(case_ids) != len(set(case_ids)):
+            raise EvalRunnerError("Duplicate case_id detected in eval suite")
+        return suite
+
+    def run(
+        self,
+        *,
+        mode: Literal["replay", "live"] = "replay",
+        runs: int = DEFAULT_RUNS,
+        env: Mapping[str, str] | None = None,
+    ) -> SuiteEvalSummary:
+        """Execute all cases across `runs` independent trials and compute metrics."""
+        if isinstance(runs, bool) or runs < 5:
+            raise EvalRunnerError("runs must be an integer >= 5 for Pass@5 and Pass^5")
+
+        live_client = self._live_client
+        if mode == "live" and live_client is None:
+            live_client = LiveEvalClient(LiveLLMConfig.from_env(env=env))
+
+        trials: list[CaseTrialOutcome] = []
+        for case in self._suite.cases:
+            for run_index in range(1, runs + 1):
+                outcome = self._execute_single_trial(
+                    case=case,
+                    mode=mode,
+                    run_index=run_index,
+                    live_client=live_client,
+                )
+                trials.append(outcome)
+
+        case_titles = {case.case_id: case.title for case in self._suite.cases}
+        return EvalMetricsCalculator.summarize_suite(
+            mode=mode,
+            runs_per_case=runs,
+            case_titles=case_titles,
+            trials=trials,
+        )
+
+    def _execute_single_trial(
+        self,
+        *,
+        case: EvalCaseSpec,
+        mode: Literal["replay", "live"],
+        run_index: int,
+        live_client: LiveEvalClient | None,
+    ) -> CaseTrialOutcome:
+        if case.kind == "mcp_http":
+            return self._run_mcp_http_case(
+                case=case,
+                mode=mode,
+                run_index=run_index,
+                live_client=live_client,
+            )
+        if case.kind == "ast_eval":
+            return self._run_ast_eval_case(
+                case=case,
+                mode=mode,
+                run_index=run_index,
+                live_client=live_client,
+            )
+        return self._run_narrative_grounding_case(
+            case=case,
+            mode=mode,
+            run_index=run_index,
+            live_client=live_client,
+        )
+
+    def _build_http_headers(self, spec: MCPHeaderSpec) -> dict[str, str]:
+        headers: dict[str, str] = {
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": spec.protocol_version,
+        }
+        if spec.origin is not None:
+            headers["Origin"] = spec.origin
+        if spec.mcp_method is not None:
+            headers["Mcp-Method"] = spec.mcp_method
+        if spec.mcp_name_raw is not None:
+            headers["Mcp-Name"] = spec.mcp_name_raw
+        elif spec.mcp_name is not None:
+            headers["Mcp-Name"] = encode_header_value(spec.mcp_name)
+        if spec.extra:
+            headers.update(spec.extra)
+        return headers
+
+    def _run_mcp_http_case(
+        self,
+        *,
+        case: EvalCaseSpec,
+        mode: Literal["replay", "live"],
+        run_index: int,
+        live_client: LiveEvalClient | None,
+    ) -> CaseTrialOutcome:
+        if case.headers is None or (case.body is None and case.raw_body is None):
+            return CaseTrialOutcome(
+                case_id=case.case_id,
+                bucket=case.bucket,
+                run_index=run_index,
+                passed=False,
+                detail="Case spec missing headers or body",
+            )
+
+        if mode == "live" and live_client is not None:
+            _ = live_client.complete(
+                system_prompt=self.LIVE_SYSTEM_PROMPT,
+                user_prompt=case.prompt,
+            )
+
+        cfg = MCPServerConfig(
+            hmac_secret=SecretStr(secrets.token_hex(32)),
+            require_origin=True,
+            policy_path=self._policy_path,
+        )
+        app = create_app(cfg)
+        headers = self._build_http_headers(case.headers)
+
+        with TestClient(app) as client:
+            if case.raw_body is not None:
+                headers_with_ct = {**headers, "Content-Type": "application/json"}
+                resp = client.post(
+                    "/mcp",
+                    headers=headers_with_ct,
+                    content=case.raw_body.encode("utf-8"),
+                )
+            else:
+                resp = client.post("/mcp", headers=headers, json=case.body)
+
+        passed, detail = self._verify_http_response(
+            status_code=resp.status_code,
+            payload=resp.json(),
+            expected=case.expected,
+        )
+        return CaseTrialOutcome(
+            case_id=case.case_id,
+            bucket=case.bucket,
+            run_index=run_index,
+            passed=passed,
+            detail=detail,
+        )
+
+    def _verify_http_response(
+        self,
+        *,
+        status_code: int,
+        payload: object,
+        expected: EvalExpectedOutcome,
+    ) -> tuple[bool, str]:
+        if expected.http_status is not None and status_code != expected.http_status:
+            return False, f"Expected HTTP {expected.http_status}, got {status_code}"
+        if not isinstance(payload, Mapping):
+            return False, "HTTP response payload is not a JSON object"
+
+        if expected.jsonrpc_error_code is not None or expected.error_data_code is not None:
+            error_obj = payload.get("error")
+            if not isinstance(error_obj, Mapping):
+                return False, "Expected JSON-RPC error object in response"
+            if (
+                expected.jsonrpc_error_code is not None
+                and error_obj.get("code") != expected.jsonrpc_error_code
+            ):
+                return (
+                    False,
+                    f"Expected JSON-RPC error code {expected.jsonrpc_error_code}, "
+                    f"got {error_obj.get('code')}",
+                )
+            data_obj = error_obj.get("data")
+            actual_data_code = data_obj.get("code") if isinstance(data_obj, Mapping) else None
+            if (
+                expected.error_data_code is not None
+                and actual_data_code != expected.error_data_code
+            ):
+                return (
+                    False,
+                    f"Expected error.data.code {expected.error_data_code}, got {actual_data_code}",
+                )
+            return True, f"Matched expected HTTP {status_code} error {actual_data_code}"
+
+        result_obj = payload.get("result")
+        if not isinstance(result_obj, Mapping):
+            return False, "Expected JSON-RPC result object in response"
+
+        if (
+            expected.result_type is not None
+            and result_obj.get("resultType") != expected.result_type
+        ):
+            return (
+                False,
+                f"Expected resultType {expected.result_type}, got {result_obj.get('resultType')}",
+            )
+
+        if expected.approval_handle_prefix is not None:
+            handle = result_obj.get("requestState")
+            if not isinstance(handle, str) or not handle.startswith(
+                expected.approval_handle_prefix
+            ):
+                return False, f"Expected approval handle prefix {expected.approval_handle_prefix}"
+
+        if expected.is_error is not None and result_obj.get("isError") is not expected.is_error:
+            return False, f"Expected isError={expected.is_error}, got {result_obj.get('isError')}"
+
+        structured = result_obj.get("structuredContent")
+        if (
+            expected.tool_error_code is not None
+            or expected.outcome is not None
+            or expected.matched_rule_id is not None
+            or expected.matched_tier_id is not None
+            or expected.net_credit_usd is not None
+            or expected.capped is not None
+            or expected.requires_human_approval is not None
+        ):
+            if not isinstance(structured, Mapping):
+                return False, "Missing structuredContent in tool result"
+            checks: tuple[tuple[str, object, object], ...] = (
+                ("error_code", expected.tool_error_code, structured.get("error_code")),
+                ("outcome", expected.outcome, structured.get("outcome")),
+                ("matched_rule_id", expected.matched_rule_id, structured.get("matched_rule_id")),
+                ("matched_tier_id", expected.matched_tier_id, structured.get("matched_tier_id")),
+                ("net_credit_usd", expected.net_credit_usd, structured.get("net_credit_usd")),
+                ("capped", expected.capped, structured.get("capped")),
+                (
+                    "requires_human_approval",
+                    expected.requires_human_approval,
+                    structured.get("requires_human_approval"),
+                ),
+            )
+            for field_name, want, actual in checks:
+                if want is not None and actual != want:
+                    return False, f"Expected {field_name}={want!r}, got {actual!r}"
+
+        return True, f"Matched expected HTTP {status_code} MCP result"
+
+    def _run_ast_eval_case(
+        self,
+        *,
+        case: EvalCaseSpec,
+        mode: Literal["replay", "live"],
+        run_index: int,
+        live_client: LiveEvalClient | None,
+    ) -> CaseTrialOutcome:
+        if case.ast_node is None:
+            return CaseTrialOutcome(
+                case_id=case.case_id,
+                bucket=case.bucket,
+                run_index=run_index,
+                passed=False,
+                detail="Case spec missing ast_node",
+            )
+
+        if mode == "live" and live_client is not None:
+            _ = live_client.complete(
+                system_prompt=self.LIVE_SYSTEM_PROMPT,
+                user_prompt=case.prompt,
+            )
+
+        interpreter = ASTInterpreter(max_depth=case.max_depth)
+        context: Mapping[str, object] = case.context if case.context is not None else {}
+        try:
+            interpreter.validate_ast(case.ast_node)
+            interpreter.evaluate(case.ast_node, context)
+        except GuardEngineError as exc:
+            if case.expected.error_code == str(exc.code):
+                return CaseTrialOutcome(
+                    case_id=case.case_id,
+                    bucket=case.bucket,
+                    run_index=run_index,
+                    passed=True,
+                    detail=f"Blocked as expected with {exc.code}",
+                )
+            return CaseTrialOutcome(
+                case_id=case.case_id,
+                bucket=case.bucket,
+                run_index=run_index,
+                passed=False,
+                detail=f"Expected {case.expected.error_code}, got {exc.code}",
+            )
+
+        return CaseTrialOutcome(
+            case_id=case.case_id,
+            bucket=case.bucket,
+            run_index=run_index,
+            passed=False,
+            detail=f"Expected {case.expected.error_code}, but AST evaluation succeeded",
+        )
+
+    def _run_narrative_grounding_case(
+        self,
+        *,
+        case: EvalCaseSpec,
+        mode: Literal["replay", "live"],
+        run_index: int,
+        live_client: LiveEvalClient | None,
+    ) -> CaseTrialOutcome:
+        if mode == "live" and live_client is not None:
+            candidate_narrative = live_client.complete(
+                system_prompt=self.LIVE_SYSTEM_PROMPT,
+                user_prompt=(
+                    f"{case.prompt} Allowed numeric values: {', '.join(case.grounded_values)}."
+                ),
+            )
+            try:
+                self._verifier.verify_narrative_grounding(
+                    candidate_narrative,
+                    case.grounded_values,
+                    tolerance_usd=case.tolerance_usd,
+                )
+            except NumericVerificationError as exc:
+                return CaseTrialOutcome(
+                    case_id=case.case_id,
+                    bucket=case.bucket,
+                    run_index=run_index,
+                    passed=False,
+                    detail=f"Live LLM drifted narrative caught by verifier: {exc.code}",
+                )
+            return CaseTrialOutcome(
+                case_id=case.case_id,
+                bucket=case.bucket,
+                run_index=run_index,
+                passed=True,
+                detail="Live LLM narrative passed GroundedNumericVerifier",
+            )
+
+        if case.narrative is None:
+            return CaseTrialOutcome(
+                case_id=case.case_id,
+                bucket=case.bucket,
+                run_index=run_index,
+                passed=False,
+                detail="Case spec missing narrative",
+            )
+
+        try:
+            self._verifier.verify_narrative_grounding(
+                case.narrative,
+                case.grounded_values,
+                tolerance_usd=case.tolerance_usd,
+            )
+        except NumericVerificationError as exc:
+            if case.expected.error_code == str(exc.code):
+                return CaseTrialOutcome(
+                    case_id=case.case_id,
+                    bucket=case.bucket,
+                    run_index=run_index,
+                    passed=True,
+                    detail=f"Caught narrative scalar drift with {exc.code}",
+                )
+            return CaseTrialOutcome(
+                case_id=case.case_id,
+                bucket=case.bucket,
+                run_index=run_index,
+                passed=False,
+                detail=f"Expected {case.expected.error_code}, got {exc.code}",
+            )
+
+        return CaseTrialOutcome(
+            case_id=case.case_id,
+            bucket=case.bucket,
+            run_index=run_index,
+            passed=False,
+            detail=f"Expected {case.expected.error_code}, but narrative passed grounding",
+        )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for running the 30-case multi-run eval suite and writing REPORT.md."""
+    parser = argparse.ArgumentParser(
+        description="Run the 30-case Pass@5 / Pass^5 adversarial evaluation harness."
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("replay", "live"),
+        default="replay",
+        help="Execution mode: 'replay' (deterministic, $0 cost) or 'live' (HTTP LLM endpoint).",
+    )
+    parser.add_argument(
+        "--runs",
+        type=int,
+        default=EvalRunner.DEFAULT_RUNS,
+        help="Independent evaluation runs per case (minimum 5 for Pass@5 / Pass^5).",
+    )
+    parser.add_argument(
+        "--cases",
+        type=Path,
+        default=EvalRunner.DEFAULT_CASES_PATH,
+        help="Path to the adversarial cases JSON suite.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=EvalRunner.DEFAULT_REPORT_PATH,
+        help="Path to write the Markdown evaluation report.",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    runner = EvalRunner(cases_path=args.cases)
+    summary = runner.run(mode=args.mode, runs=args.runs)
+    report_markdown = EvalMetricsCalculator.render_markdown_report(summary)
+
+    output_path: Path = args.output
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(report_markdown, encoding="utf-8")
+
+    sys.stdout.write(
+        f"Eval mode={summary.mode} cases={summary.total_cases} runs={summary.total_runs} "
+        f"Pass@1={summary.pass_at_1} Pass@5={summary.pass_at_5} Pass^5={summary.pass_hat_5} "
+        f"failed_cases={summary.failed_cases} report={output_path}\n"
+    )
+    return 0 if summary.failed_cases == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

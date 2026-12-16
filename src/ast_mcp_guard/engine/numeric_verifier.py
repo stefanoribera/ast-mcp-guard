@@ -1,7 +1,10 @@
 """Deterministic Decimal arithmetic and SLA credit verification engine."""
 
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import ClassVar
 
 from ast_mcp_guard.engine.errors import EngineErrorCode, NumericVerificationError
 
@@ -288,4 +291,54 @@ class NumericVerifier:
 
 class GroundedNumericVerifier(NumericVerifier):
     """Grounded deterministic Decimal verifier for FinOps SLA claims."""
+
+    _NARRATIVE_SCALAR_PATTERN: ClassVar[re.Pattern[str]] = re.compile(
+        r"(?:(?<=^)|(?<=[\s$+(]))-?\d{1,3}(?:,\d{3})*(?:\.\d+)?(?=$|[\s%.,;:!?)])"
+        r"|(?:(?<=^)|(?<=[\s$+(]))-?\d+(?:\.\d+)?(?=$|[\s%.,;:!?)])"
+    )
+
+    def verify_narrative_grounding(
+        self,
+        narrative: str,
+        grounded_values: Sequence[Decimal | int | str],
+        *,
+        tolerance_usd: Decimal | int | str = Decimal("0.00"),
+    ) -> tuple[Decimal, ...]:
+        """Verify every numeric scalar in an LLM narrative matches an authoritative Decimal."""
+        if not isinstance(narrative, str):
+            raise NumericVerificationError(
+                EngineErrorCode.NUMERIC_INVALID_DECIMAL,
+                "narrative must be a string",
+                {"actual_type": type(narrative).__name__},
+            )
+
+        tolerance = self.parse_strict_decimal(tolerance_usd, "tolerance_usd")
+        if tolerance < self.ZERO_USD:
+            raise NumericVerificationError(
+                EngineErrorCode.NUMERIC_NEGATIVE_OR_OUT_OF_RANGE,
+                "tolerance_usd must be non-negative",
+                {"tolerance_usd": str(tolerance)},
+            )
+
+        grounded_decimals = tuple(
+            self.parse_strict_decimal(val, f"grounded_values[{idx}]")
+            for idx, val in enumerate(grounded_values)
+        )
+
+        extracted: list[Decimal] = []
+        for match in self._NARRATIVE_SCALAR_PATTERN.finditer(narrative):
+            cleaned_token = match.group(0).replace(",", "")
+            scalar = self.parse_strict_decimal(cleaned_token, "narrative_scalar")
+            if not any(abs(scalar - ref) <= tolerance for ref in grounded_decimals):
+                raise NumericVerificationError(
+                    EngineErrorCode.NUMERIC_CLAIM_MISMATCH,
+                    "Narrative contains ungrounded or drifted numeric scalar",
+                    {
+                        "narrative_scalar": str(scalar),
+                        "grounded_values": [str(ref) for ref in grounded_decimals],
+                        "tolerance_usd": str(tolerance),
+                    },
+                )
+            extracted.append(scalar)
+        return tuple(extracted)
 

@@ -1,0 +1,44 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB}
+    volumes:
+      - ./db/01_policy_schema.sql:/docker-entrypoint-initdb.d/01_policy_schema.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  ast-mcp-guard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      AST_MCP_GUARD_HMAC_SECRET: ${AST_MCP_GUARD_HMAC_SECRET:?set AST_MCP_GUARD_HMAC_SECRET}
+      AST_MCP_GUARD_POSTGRES_DSN: ${AST_MCP_GUARD_POSTGRES_DSN:?set AST_MCP_GUARD_POSTGRES_DSN}
+      AST_MCP_GUARD_ALLOWED_ORIGINS: ${AST_MCP_GUARD_ALLOWED_ORIGINS:-http://localhost:*,http://127.0.0.1:*}
+      AST_MCP_GUARD_POLICY_PATH: /app/policies/finops_sla_v1.json
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:

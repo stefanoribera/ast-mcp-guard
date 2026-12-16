@@ -1,11 +1,14 @@
 """Schema-validated FinOps SLA policy store and fail-closed claim evaluator."""
 
 import json
+import os
 from collections.abc import Mapping
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
+from typing import ClassVar
 
+import psycopg
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ast_mcp_guard.engine.ast_interpreter import ASTInterpreter
@@ -106,6 +109,118 @@ class PolicyEvaluationDecision(BaseModel):
 class PolicyStore:
     """In-memory registry and deterministic evaluator for FinOps SLA policies."""
 
+    DEFAULT_POLICY_PATH: ClassVar[Path] = Path("policies/finops_sla_v1.json")
+    ENV_POSTGRES_DSN_VAR: ClassVar[str] = "AST_MCP_GUARD_POSTGRES_DSN"
+    POSTGRES_LOAD_POLICY_CTE_SQL: ClassVar[str] = """
+WITH rule_params AS (
+    SELECT
+        prp.scope_id,
+        prp.rule_id,
+        jsonb_object_agg(prp.param_key, prp.param_value ORDER BY prp.param_key) AS params
+    FROM policy_rule_parameters AS prp
+    WHERE prp.scope_id = %(policy_id)s
+    GROUP BY prp.scope_id, prp.rule_id
+)
+SELECT jsonb_build_object(
+    'policy_id', ps.scope_id,
+    'version', ps.policy_version,
+    'domain', ps.domain,
+    'currency', ps.currency,
+    'max_ast_depth', ps.max_ast_depth,
+    'human_approval_threshold_usd', to_char(ps.human_approval_threshold_usd, 'FM999999990.00'),
+    'supported_service_tiers', COALESCE(
+        (
+            SELECT jsonb_object_agg(
+                tier_map.service_tier,
+                tier_map.committed_sla_pct
+                ORDER BY tier_map.service_tier
+            )
+            FROM (
+                SELECT DISTINCT
+                    rp.params ->> 'service_tier' AS service_tier,
+                    rp.params ->> 'committed_sla_pct' AS committed_sla_pct
+                FROM policy_rules AS pr
+                JOIN rule_params AS rp
+                    ON rp.scope_id = pr.scope_id AND rp.rule_id = pr.rule_id
+                WHERE pr.scope_id = ps.scope_id
+                    AND pr.rule_category = 'sla_credit_tier'
+                    AND pr.is_enabled = TRUE
+                    AND (rp.params ->> 'service_tier') IS NOT NULL
+                    AND (rp.params ->> 'committed_sla_pct') IS NOT NULL
+            ) AS tier_map
+        ),
+        '{}'::jsonb
+    ),
+    'guard_rules', COALESCE(
+        (
+            SELECT jsonb_agg(
+                jsonb_build_object(
+                    'rule_id', pr.rule_id,
+                    'priority', pr.priority,
+                    'description', pr.description,
+                    'condition', pr.condition_ast,
+                    'reason', COALESCE(rp.params ->> 'reason', pr.description)
+                )
+                ORDER BY pr.priority ASC, pr.rule_id ASC
+            )
+            FROM policy_rules AS pr
+            LEFT JOIN rule_params AS rp
+                ON rp.scope_id = pr.scope_id AND rp.rule_id = pr.rule_id
+            WHERE pr.scope_id = ps.scope_id
+                AND pr.rule_category = 'guard'
+                AND pr.is_enabled = TRUE
+        ),
+        '[]'::jsonb
+    ),
+    'sla_credit_tiers', COALESCE(
+        (
+            SELECT jsonb_agg(
+                jsonb_build_object(
+                    'tier_id', pr.rule_id,
+                    'service_tier', rp.params ->> 'service_tier',
+                    'priority', pr.priority,
+                    'committed_sla_pct', rp.params ->> 'committed_sla_pct',
+                    'credit_rate_pct', rp.params ->> 'credit_rate_pct',
+                    'max_monthly_cap_pct', rp.params ->> 'max_monthly_cap_pct',
+                    'condition', pr.condition_ast
+                )
+                ORDER BY pr.priority ASC, pr.rule_id ASC
+            )
+            FROM policy_rules AS pr
+            JOIN rule_params AS rp
+                ON rp.scope_id = pr.scope_id AND rp.rule_id = pr.rule_id
+            WHERE pr.scope_id = ps.scope_id
+                AND pr.rule_category = 'sla_credit_tier'
+                AND pr.is_enabled = TRUE
+        ),
+        '[]'::jsonb
+    ),
+    'escalation_rules', COALESCE(
+        (
+            SELECT jsonb_agg(
+                jsonb_build_object(
+                    'rule_id', pr.rule_id,
+                    'description', pr.description,
+                    'condition', pr.condition_ast,
+                    'reason', COALESCE(rp.params ->> 'reason', pr.description)
+                )
+                ORDER BY pr.priority ASC, pr.rule_id ASC
+            )
+            FROM policy_rules AS pr
+            LEFT JOIN rule_params AS rp
+                ON rp.scope_id = pr.scope_id AND rp.rule_id = pr.rule_id
+            WHERE pr.scope_id = ps.scope_id
+                AND pr.rule_category = 'escalation'
+                AND pr.is_enabled = TRUE
+        ),
+        '[]'::jsonb
+    )
+)::text AS policy_json
+FROM policy_scopes AS ps
+WHERE ps.scope_id = %(policy_id)s
+  AND ps.is_active = TRUE;
+""".strip()
+
     def __init__(self, verifier: NumericVerifier | None = None) -> None:
         """Initialize an empty policy store with a NumericVerifier instance."""
         self._policies: dict[str, PolicyDocument] = {}
@@ -158,6 +273,122 @@ class PolicyStore:
                 {"path": str(file_path)},
             ) from exc
         return cls.from_json(raw_json)
+
+    @classmethod
+    def from_postgres_connection(
+        cls,
+        conn: psycopg.Connection[object],
+        policy_id: str = "finops_sla_v1",
+    ) -> PolicyStore:
+        """Load a 3NF policy scope from PostgreSQL 18 via a single-CTE jsonb_object_agg query."""
+        normalized_id = policy_id.strip()
+        if not normalized_id:
+            raise PolicyStoreError(
+                EngineErrorCode.POLICY_VALIDATION_ERROR,
+                "policy_id must be a non-empty string",
+            )
+
+        try:
+            with conn.cursor() as cur:
+                cur.execute(cls.POSTGRES_LOAD_POLICY_CTE_SQL, {"policy_id": normalized_id})
+                row = cur.fetchone()
+        except psycopg.Error as exc:
+            raise PolicyStoreError(
+                EngineErrorCode.POLICY_LOAD_ERROR,
+                f"PostgreSQL policy query failed for '{normalized_id}'",
+                {"policy_id": normalized_id, "error_type": type(exc).__name__},
+            ) from exc
+
+        if row is None:
+            raise PolicyStoreError(
+                EngineErrorCode.POLICY_NOT_FOUND,
+                f"Active policy scope not found in PostgreSQL: {normalized_id}",
+                {"policy_id": normalized_id},
+            )
+
+        raw_payload = row["policy_json"] if isinstance(row, Mapping) else row[0]
+        if raw_payload is None:
+            raise PolicyStoreError(
+                EngineErrorCode.POLICY_NOT_FOUND,
+                f"Active policy scope returned empty payload: {normalized_id}",
+                {"policy_id": normalized_id},
+            )
+
+        if isinstance(raw_payload, str):
+            return cls.from_json(raw_payload)
+        if isinstance(raw_payload, Mapping):
+            try:
+                raw_json = json.dumps(raw_payload, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise PolicyStoreError(
+                    EngineErrorCode.POLICY_VALIDATION_ERROR,
+                    "PostgreSQL policy mapping could not be serialized as strict JSON",
+                    {"policy_id": normalized_id},
+                ) from exc
+            return cls.from_json(raw_json)
+
+        raise PolicyStoreError(
+            EngineErrorCode.POLICY_LOAD_ERROR,
+            "Unexpected PostgreSQL policy payload type",
+            {"policy_id": normalized_id, "actual_type": type(raw_payload).__name__},
+        )
+
+    @classmethod
+    def from_postgres(
+        cls,
+        dsn: str,
+        policy_id: str = "finops_sla_v1",
+        *,
+        connect_timeout: int = 5,
+    ) -> PolicyStore:
+        """Connect to PostgreSQL 18 with psycopg3 and load a validated PolicyStore."""
+        stripped_dsn = dsn.strip()
+        if not stripped_dsn or not stripped_dsn.startswith(("postgresql://", "postgres://")):
+            raise PolicyStoreError(
+                EngineErrorCode.POLICY_LOAD_ERROR,
+                "PostgreSQL DSN must be a non-empty postgresql:// or postgres:// URI",
+            )
+        if isinstance(connect_timeout, bool) or connect_timeout < 1:
+            raise PolicyStoreError(
+                EngineErrorCode.POLICY_LOAD_ERROR,
+                "connect_timeout must be a positive integer",
+            )
+
+        try:
+            with psycopg.connect(
+                stripped_dsn,
+                connect_timeout=connect_timeout,
+                autocommit=True,
+            ) as conn:
+                return cls.from_postgres_connection(conn, policy_id=policy_id)
+        except PolicyStoreError:
+            raise
+        except psycopg.Error as exc:
+            raise PolicyStoreError(
+                EngineErrorCode.POLICY_LOAD_ERROR,
+                f"Failed to connect to PostgreSQL to load policy '{policy_id}'",
+                {"policy_id": policy_id, "error_type": type(exc).__name__},
+            ) from exc
+
+    @classmethod
+    def from_env_or_file(
+        cls,
+        policy_path: Path | str = DEFAULT_POLICY_PATH,
+        policy_id: str = "finops_sla_v1",
+        env: Mapping[str, str] | None = None,
+    ) -> PolicyStore:
+        """Load policy from PostgreSQL when DSN env var is set, else zero-config local JSON."""
+        source = os.environ if env is None else env
+        if cls.ENV_POSTGRES_DSN_VAR in source:
+            raw_dsn = source[cls.ENV_POSTGRES_DSN_VAR]
+            if not raw_dsn.strip():
+                raise PolicyStoreError(
+                    EngineErrorCode.POLICY_LOAD_ERROR,
+                    f"Environment variable {cls.ENV_POSTGRES_DSN_VAR} must not be empty",
+                    {"env_var": cls.ENV_POSTGRES_DSN_VAR},
+                )
+            return cls.from_postgres(raw_dsn, policy_id=policy_id)
+        return cls.from_file(policy_path)
 
     def register(self, document: PolicyDocument) -> None:
         """Validate all Decimal fields, unique IDs, and AST conditions, then register."""

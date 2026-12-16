@@ -59,9 +59,15 @@ class GuardMCPServer:
         """Initialize the guarded MCP server and register tools and SEP-2549 cache hints."""
         self._config = config
         self._verifier = verifier if verifier is not None else GroundedNumericVerifier()
-        self._policy_store = (
-            policy_store if policy_store is not None else PolicyStore.from_file(config.policy_path)
-        )
+        if policy_store is not None:
+            self._policy_store = policy_store
+        elif config.postgres_dsn is not None:
+            self._policy_store = PolicyStore.from_postgres(
+                config.postgres_dsn.get_secret_value(),
+                policy_id=config.default_policy_id,
+            )
+        else:
+            self._policy_store = PolicyStore.from_file(config.policy_path)
         self._step_limiter = (
             step_limiter
             if step_limiter is not None

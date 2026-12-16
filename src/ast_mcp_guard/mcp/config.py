@@ -62,6 +62,7 @@ class MCPServerConfig(BaseModel):
     ENV_HMAC_SIGNING_VAR: ClassVar[str] = "AST_MCP_GUARD_HMAC_SECRET"
     ENV_ALLOWED_ORIGINS: ClassVar[str] = "AST_MCP_GUARD_ALLOWED_ORIGINS"
     ENV_POLICY_PATH: ClassVar[str] = "AST_MCP_GUARD_POLICY_PATH"
+    ENV_POSTGRES_DSN_VAR: ClassVar[str] = "AST_MCP_GUARD_POSTGRES_DSN"
     ENV_APPROVAL_TTL_SECONDS: ClassVar[str] = "AST_MCP_GUARD_APPROVAL_TTL_SECONDS"
     ENV_MAX_STEPS_PER_TRACE: ClassVar[str] = "AST_MCP_GUARD_MAX_STEPS_PER_TRACE"
     ENV_TOOLS_LIST_TTL_MS: ClassVar[str] = "AST_MCP_GUARD_TOOLS_LIST_TTL_MS"
@@ -89,6 +90,7 @@ class MCPServerConfig(BaseModel):
     allowed_origins: tuple[str, ...] = DEFAULT_ALLOWED_ORIGINS
     require_origin: bool = False
     policy_path: Path = DEFAULT_POLICY_PATH
+    postgres_dsn: SecretStr | None = None
     default_policy_id: str = Field(default="finops_sla_v1", min_length=1)
     approval_threshold_usd: Decimal = DEFAULT_APPROVAL_THRESHOLD_USD
     approval_ttl_seconds: int = Field(default=DEFAULT_APPROVAL_TTL_SECONDS, ge=1, le=86_400)
@@ -147,6 +149,19 @@ class MCPServerConfig(BaseModel):
                 )
             normalized.append(stripped)
         return tuple(normalized)
+
+    @field_validator("postgres_dsn")
+    @classmethod
+    def _validate_postgres_dsn(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        stripped = value.get_secret_value().strip()
+        if not stripped or not stripped.startswith(("postgresql://", "postgres://")):
+            raise MCPConfigError(
+                MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                "postgres_dsn must be a non-empty postgresql:// or postgres:// URI",
+            )
+        return value
 
     @field_validator("approval_threshold_usd", mode="before")
     @classmethod
@@ -226,6 +241,17 @@ class MCPServerConfig(BaseModel):
                 )
             policy_path = Path(raw_policy)
 
+        postgres_dsn: SecretStr | None = None
+        if cls.ENV_POSTGRES_DSN_VAR in source:
+            raw_dsn = source[cls.ENV_POSTGRES_DSN_VAR].strip()
+            if not raw_dsn:
+                raise MCPConfigError(
+                    MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                    f"Environment variable {cls.ENV_POSTGRES_DSN_VAR} must not be empty",
+                    {"env_var": cls.ENV_POSTGRES_DSN_VAR},
+                )
+            postgres_dsn = SecretStr(raw_dsn)
+
         approval_ttl_seconds = cls._parse_int_env(
             source,
             cls.ENV_APPROVAL_TTL_SECONDS,
@@ -264,6 +290,7 @@ class MCPServerConfig(BaseModel):
                 hmac_secret=SecretStr(secret_raw),
                 allowed_origins=allowed_origins,
                 policy_path=policy_path,
+                postgres_dsn=postgres_dsn,
                 approval_ttl_seconds=approval_ttl_seconds,
                 max_steps_per_trace=max_steps_per_trace,
                 tools_list_ttl_ms=tools_list_ttl_ms,
