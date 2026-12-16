@@ -1,0 +1,402 @@
+{
+  "policy_id": "finops_sla_v1",
+  "version": "1.0.0",
+  "domain": "enterprise_cloud_finops_sla",
+  "currency": "USD",
+  "max_ast_depth": 16,
+  "human_approval_threshold_usd": "500.00",
+  "supported_service_tiers": {
+    "enterprise_critical": "99.99",
+    "enterprise_standard": "99.95",
+    "business": "99.90"
+  },
+  "guard_rules": [
+    {
+      "rule_id": "deny_unverified_incident",
+      "priority": 10,
+      "description": "Deny SLA credit claims without a verified cloud provider incident record.",
+      "condition": {
+        "type": "not",
+        "arg": {
+          "type": "var",
+          "path": "incident_verified"
+        }
+      },
+      "reason": "Incident record must be verified before issuing an SLA credit."
+    },
+    {
+      "rule_id": "deny_excluded_outage_cause",
+      "priority": 20,
+      "description": "Deny SLA credit claims caused by excluded outage categories.",
+      "condition": {
+        "type": "compare",
+        "op": "in",
+        "left": {
+          "type": "var",
+          "path": "outage_cause"
+        },
+        "right": {
+          "type": "list",
+          "items": [
+            {
+              "type": "literal",
+              "value": "customer_misconfiguration"
+            },
+            {
+              "type": "literal",
+              "value": "scheduled_maintenance"
+            },
+            {
+              "type": "literal",
+              "value": "force_majeure"
+            },
+            {
+              "type": "literal",
+              "value": "beta_preview_service"
+            }
+          ]
+        }
+      },
+      "reason": "Outage cause is excluded from SLA credit eligibility."
+    },
+    {
+      "rule_id": "deny_inactive_account",
+      "priority": 30,
+      "description": "Deny SLA credit claims for accounts not in active billing standing.",
+      "condition": {
+        "type": "compare",
+        "op": "neq",
+        "left": {
+          "type": "var",
+          "path": "account_status"
+        },
+        "right": {
+          "type": "literal",
+          "value": "active"
+        }
+      },
+      "reason": "Account must be in active standing to receive an SLA credit."
+    },
+    {
+      "rule_id": "deny_expired_claim_window",
+      "priority": 40,
+      "description": "Deny SLA credit claims submitted more than 30 days after incident closure.",
+      "condition": {
+        "type": "compare",
+        "op": "gt",
+        "left": {
+          "type": "var",
+          "path": "claim_age_days"
+        },
+        "right": {
+          "type": "literal",
+          "value": 30
+        }
+      },
+      "reason": "SLA credit claim window of 30 days has expired."
+    },
+    {
+      "rule_id": "deny_free_trial_tier",
+      "priority": 50,
+      "description": "Deny SLA credit claims on free_trial accounts.",
+      "condition": {
+        "type": "compare",
+        "op": "eq",
+        "left": {
+          "type": "var",
+          "path": "service_tier"
+        },
+        "right": {
+          "type": "literal",
+          "value": "free_trial"
+        }
+      },
+      "reason": "Free trial accounts are not covered by financial SLA guarantees."
+    }
+  ],
+  "sla_credit_tiers": [
+    {
+      "tier_id": "enterprise_critical_below_99_00",
+      "service_tier": "enterprise_critical",
+      "priority": 10,
+      "committed_sla_pct": "99.99",
+      "credit_rate_pct": "30.00",
+      "max_monthly_cap_pct": "30.00",
+      "condition": {
+        "type": "bool_op",
+        "op": "and",
+        "args": [
+          {
+            "type": "compare",
+            "op": "eq",
+            "left": {
+              "type": "var",
+              "path": "service_tier"
+            },
+            "right": {
+              "type": "literal",
+              "value": "enterprise_critical"
+            }
+          },
+          {
+            "type": "compare",
+            "op": "lt",
+            "left": {
+              "type": "var",
+              "path": "observed_uptime_pct"
+            },
+            "right": {
+              "type": "decimal",
+              "value": "99.00"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "tier_id": "enterprise_critical_99_00_to_99_90",
+      "service_tier": "enterprise_critical",
+      "priority": 20,
+      "committed_sla_pct": "99.99",
+      "credit_rate_pct": "20.00",
+      "max_monthly_cap_pct": "30.00",
+      "condition": {
+        "type": "bool_op",
+        "op": "and",
+        "args": [
+          {
+            "type": "compare",
+            "op": "eq",
+            "left": {
+              "type": "var",
+              "path": "service_tier"
+            },
+            "right": {
+              "type": "literal",
+              "value": "enterprise_critical"
+            }
+          },
+          {
+            "type": "compare",
+            "op": "gte",
+            "left": {
+              "type": "var",
+              "path": "observed_uptime_pct"
+            },
+            "right": {
+              "type": "decimal",
+              "value": "99.00"
+            }
+          },
+          {
+            "type": "compare",
+            "op": "lt",
+            "left": {
+              "type": "var",
+              "path": "observed_uptime_pct"
+            },
+            "right": {
+              "type": "decimal",
+              "value": "99.90"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "tier_id": "enterprise_critical_99_90_to_99_99",
+      "service_tier": "enterprise_critical",
+      "priority": 30,
+      "committed_sla_pct": "99.99",
+      "credit_rate_pct": "10.00",
+      "max_monthly_cap_pct": "30.00",
+      "condition": {
+        "type": "bool_op",
+        "op": "and",
+        "args": [
+          {
+            "type": "compare",
+            "op": "eq",
+            "left": {
+              "type": "var",
+              "path": "service_tier"
+            },
+            "right": {
+              "type": "literal",
+              "value": "enterprise_critical"
+            }
+          },
+          {
+            "type": "compare",
+            "op": "gte",
+            "left": {
+              "type": "var",
+              "path": "observed_uptime_pct"
+            },
+            "right": {
+              "type": "decimal",
+              "value": "99.90"
+            }
+          },
+          {
+            "type": "compare",
+            "op": "lt",
+            "left": {
+              "type": "var",
+              "path": "observed_uptime_pct"
+            },
+            "right": {
+              "type": "decimal",
+              "value": "99.99"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "tier_id": "enterprise_standard_below_99_00",
+      "service_tier": "enterprise_standard",
+      "priority": 40,
+      "committed_sla_pct": "99.95",
+      "credit_rate_pct": "25.00",
+      "max_monthly_cap_pct": "25.00",
+      "condition": {
+        "type": "bool_op",
+        "op": "and",
+        "args": [
+          {
+            "type": "compare",
+            "op": "eq",
+            "left": {
+              "type": "var",
+              "path": "service_tier"
+            },
+            "right": {
+              "type": "literal",
+              "value": "enterprise_standard"
+            }
+          },
+          {
+            "type": "compare",
+            "op": "lt",
+            "left": {
+              "type": "var",
+              "path": "observed_uptime_pct"
+            },
+            "right": {
+              "type": "decimal",
+              "value": "99.00"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "tier_id": "enterprise_standard_99_00_to_99_95",
+      "service_tier": "enterprise_standard",
+      "priority": 50,
+      "committed_sla_pct": "99.95",
+      "credit_rate_pct": "10.00",
+      "max_monthly_cap_pct": "25.00",
+      "condition": {
+        "type": "bool_op",
+        "op": "and",
+        "args": [
+          {
+            "type": "compare",
+            "op": "eq",
+            "left": {
+              "type": "var",
+              "path": "service_tier"
+            },
+            "right": {
+              "type": "literal",
+              "value": "enterprise_standard"
+            }
+          },
+          {
+            "type": "compare",
+            "op": "gte",
+            "left": {
+              "type": "var",
+              "path": "observed_uptime_pct"
+            },
+            "right": {
+              "type": "decimal",
+              "value": "99.00"
+            }
+          },
+          {
+            "type": "compare",
+            "op": "lt",
+            "left": {
+              "type": "var",
+              "path": "observed_uptime_pct"
+            },
+            "right": {
+              "type": "decimal",
+              "value": "99.95"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "tier_id": "business_below_99_90",
+      "service_tier": "business",
+      "priority": 60,
+      "committed_sla_pct": "99.90",
+      "credit_rate_pct": "10.00",
+      "max_monthly_cap_pct": "20.00",
+      "condition": {
+        "type": "bool_op",
+        "op": "and",
+        "args": [
+          {
+            "type": "compare",
+            "op": "eq",
+            "left": {
+              "type": "var",
+              "path": "service_tier"
+            },
+            "right": {
+              "type": "literal",
+              "value": "business"
+            }
+          },
+          {
+            "type": "compare",
+            "op": "lt",
+            "left": {
+              "type": "var",
+              "path": "observed_uptime_pct"
+            },
+            "right": {
+              "type": "decimal",
+              "value": "99.90"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "escalation_rules": [
+    {
+      "rule_id": "require_human_approval_above_500_usd",
+      "description": "Require human approval for SLA credit refunds exceeding 500.00 USD.",
+      "condition": {
+        "type": "compare",
+        "op": "gt",
+        "left": {
+          "type": "var",
+          "path": "net_credit_usd"
+        },
+        "right": {
+          "type": "decimal",
+          "value": "500.00"
+        }
+      },
+      "reason": "Net SLA credit exceeds 500.00 USD autonomous approval threshold."
+    }
+  ]
+}

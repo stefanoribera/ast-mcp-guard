@@ -1,0 +1,48 @@
+# --- SECRETS, CREDENTIALS & LOCAL ENV ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*secret*
+*credentials*.json
+*.tfvars
+
+# --- AGENT DIRECTIVES, HOOKS & INTERNAL SCRATCHPADS ---
+AGENTS.md
+.agent/
+.agentignore
+.gemini/
+.claude/
+.cursor/
+docs/PROGRESS.md
+
+# --- PYTHON / UV / TEST / COVERAGE ARTIFACTS ---
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# --- DATABASES, LOGS & OS/IDE NOISE ---
+*.db
+*.sqlite
+*.sqlite3
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
