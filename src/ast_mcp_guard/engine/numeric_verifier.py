@@ -284,3 +284,8 @@ class NumericVerifier:
                 EngineErrorCode.NUMERIC_NEGATIVE_OR_OUT_OF_RANGE,
                 "approval_threshold_usd must be non-negative",
             )
+
+
+class GroundedNumericVerifier(NumericVerifier):
+    """Grounded deterministic Decimal verifier for FinOps SLA claims."""
+

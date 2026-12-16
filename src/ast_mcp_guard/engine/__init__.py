@@ -18,6 +18,9 @@ from ast_mcp_guard.engine.errors import (
     NumericVerificationError as NumericVerificationError,
 )
 from ast_mcp_guard.engine.errors import PolicyStoreError as PolicyStoreError
+from ast_mcp_guard.engine.numeric_verifier import (
+    GroundedNumericVerifier as GroundedNumericVerifier,
+)
 from ast_mcp_guard.engine.numeric_verifier import NumericVerifier as NumericVerifier
 from ast_mcp_guard.engine.numeric_verifier import SLACreditInput as SLACreditInput
 from ast_mcp_guard.engine.numeric_verifier import SLACreditResult as SLACreditResult

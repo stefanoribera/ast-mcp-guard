@@ -1,0 +1,564 @@
+"""Stateless MCP 2026-07-28 Streamable HTTP server wired to the FinOps policy engine."""
+
+import json
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
+from decimal import Decimal
+from typing import ClassVar
+
+import mcp.types as types
+from fastapi import FastAPI
+from mcp.server.caching import CacheHint
+from mcp.server.context import ServerRequestContext
+from mcp.server.lowlevel import Server
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.shared.exceptions import MCPError
+from mcp.types.jsonrpc import INVALID_PARAMS
+
+from ast_mcp_guard.engine.errors import (
+    EngineErrorCode,
+    GuardEngineError,
+    NumericVerificationError,
+)
+from ast_mcp_guard.engine.numeric_verifier import GroundedNumericVerifier, SLACreditInput
+from ast_mcp_guard.engine.policy_store import (
+    PolicyDecisionOutcome,
+    PolicyEvaluationDecision,
+    PolicyStore,
+)
+from ast_mcp_guard.mcp.approval_gate import (
+    ApprovalGateError,
+    ApprovalResponseInvalidError,
+    StatelessApprovalGate,
+)
+from ast_mcp_guard.mcp.config import MCPGuardErrorCode, MCPServerConfig
+from ast_mcp_guard.mcp.protocol_firewall import ProtocolFirewallMiddleware
+from ast_mcp_guard.mcp.step_limiter import (
+    InvalidTraceIdError,
+    StepBudgetExceededError,
+    StepBudgetStatus,
+    StepLimiter,
+)
+
+
+class GuardMCPServer:
+    """Stateless MCP 2026-07-28 server enforcing AST policies, Decimal math, and MRTR HITL."""
+
+    TOOL_EVALUATE_SLA_CREDIT: ClassVar[str] = "evaluate_sla_credit"
+    TOOL_VERIFY_SLA_CALCULATION: ClassVar[str] = "verify_sla_calculation"
+
+    def __init__(
+        self,
+        config: MCPServerConfig,
+        *,
+        policy_store: PolicyStore | None = None,
+        step_limiter: StepLimiter | None = None,
+        approval_gate: StatelessApprovalGate | None = None,
+        verifier: GroundedNumericVerifier | None = None,
+    ) -> None:
+        """Initialize the guarded MCP server and register tools and SEP-2549 cache hints."""
+        self._config = config
+        self._verifier = verifier if verifier is not None else GroundedNumericVerifier()
+        self._policy_store = (
+            policy_store if policy_store is not None else PolicyStore.from_file(config.policy_path)
+        )
+        self._step_limiter = (
+            step_limiter
+            if step_limiter is not None
+            else StepLimiter(max_steps=config.max_steps_per_trace)
+        )
+        self._approval_gate = (
+            approval_gate
+            if approval_gate is not None
+            else StatelessApprovalGate(
+                secret=config.hmac_secret,
+                ttl_seconds=config.approval_ttl_seconds,
+                threshold_usd=config.approval_threshold_usd,
+            )
+        )
+        self._mcp_server = Server(
+            name=config.server_name,
+            version=config.server_version,
+            cache_hints={
+                "tools/list": CacheHint(
+                    ttl_ms=config.tools_list_ttl_ms,
+                    scope=config.tools_list_cache_scope,
+                )
+            },
+            on_list_tools=self._handle_list_tools,
+            on_call_tool=self._handle_call_tool,
+        )
+
+    @property
+    def mcp_server(self) -> Server[object]:
+        """Return the underlying mcp v2.3.0 low-level Server instance."""
+        return self._mcp_server
+
+    @property
+    def config(self) -> MCPServerConfig:
+        """Return the immutable server configuration."""
+        return self._config
+
+    @property
+    def step_limiter(self) -> StepLimiter:
+        """Return the per-trace step limiter."""
+        return self._step_limiter
+
+    @property
+    def approval_gate(self) -> StatelessApprovalGate:
+        """Return the stateless HMAC approval gate."""
+        return self._approval_gate
+
+    async def _handle_list_tools(
+        self,
+        ctx: ServerRequestContext[object],
+        params: types.PaginatedRequestParams | None,
+    ) -> types.ListToolsResult:
+        _ = (ctx, params)
+        tools = [
+            types.Tool(
+                name=self.TOOL_EVALUATE_SLA_CREDIT,
+                title="Evaluate FinOps SLA Credit",
+                description=(
+                    "Deterministically evaluate an enterprise cloud SLA credit claim using "
+                    "fail-closed AST rules, ROUND_HALF_UP Decimal math, and SEP-2322/2567 "
+                    "human approval for credits above 500.00 USD."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "trace_id": {"type": "string", "minLength": 1},
+                        "policy_id": {"type": "string"},
+                        "incident_verified": {"type": "boolean"},
+                        "outage_cause": {"type": "string"},
+                        "account_status": {"type": "string"},
+                        "claim_age_days": {"type": "integer", "minimum": 0},
+                        "service_tier": {"type": "string"},
+                        "monthly_invoice_usd": {"type": ["string", "integer"]},
+                        "observed_uptime_pct": {"type": ["string", "integer"]},
+                        "total_minutes": {"type": ["string", "integer"]},
+                        "downtime_minutes": {"type": ["string", "integer"]},
+                        "prior_credits_applied_usd": {"type": ["string", "integer"]},
+                        "claimed_credit_usd": {"type": ["string", "integer"]},
+                    },
+                    "required": [
+                        "trace_id",
+                        "incident_verified",
+                        "outage_cause",
+                        "account_status",
+                        "claim_age_days",
+                        "service_tier",
+                        "monthly_invoice_usd",
+                    ],
+                },
+            ),
+            types.Tool(
+                name=self.TOOL_VERIFY_SLA_CALCULATION,
+                title="Verify SLA Decimal Calculation",
+                description=(
+                    "Compute authoritative uptime percentage and SLA credit amounts using "
+                    "GroundedNumericVerifier without floating-point arithmetic."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "trace_id": {"type": "string", "minLength": 1},
+                        "monthly_invoice_usd": {"type": ["string", "integer"]},
+                        "committed_sla_pct": {"type": ["string", "integer"]},
+                        "tier_credit_rate_pct": {"type": ["string", "integer"]},
+                        "max_monthly_cap_pct": {"type": ["string", "integer"]},
+                        "observed_uptime_pct": {"type": ["string", "integer"]},
+                        "total_minutes": {"type": ["string", "integer"]},
+                        "downtime_minutes": {"type": ["string", "integer"]},
+                        "prior_credits_applied_usd": {"type": ["string", "integer"]},
+                        "approval_threshold_usd": {"type": ["string", "integer"]},
+                        "claimed_credit_usd": {"type": ["string", "integer"]},
+                        "tolerance_usd": {"type": ["string", "integer"]},
+                    },
+                    "required": [
+                        "trace_id",
+                        "monthly_invoice_usd",
+                        "committed_sla_pct",
+                        "tier_credit_rate_pct",
+                        "max_monthly_cap_pct",
+                    ],
+                },
+            ),
+        ]
+        return types.ListToolsResult(
+            tools=tools,
+            ttl_ms=self._config.tools_list_ttl_ms,
+            cache_scope=self._config.tools_list_cache_scope,
+        )
+
+    async def _handle_call_tool(
+        self,
+        ctx: ServerRequestContext[object],
+        params: types.CallToolRequestParams,
+    ) -> types.CallToolResult | types.InputRequiredResult:
+        _ = ctx
+        tool_name = params.name
+        if tool_name not in (self.TOOL_EVALUATE_SLA_CREDIT, self.TOOL_VERIFY_SLA_CALCULATION):
+            raise MCPError(code=INVALID_PARAMS, message=f"Unknown tool: {tool_name}")
+
+        arguments: dict[str, object] = (
+            dict(params.arguments) if isinstance(params.arguments, Mapping) else {}
+        )
+        meta_dict: dict[str, object] | None = (
+            dict(params.meta) if isinstance(params.meta, Mapping) else None
+        )
+
+        try:
+            trace_id = self._step_limiter.extract_trace_id(arguments, meta_dict)
+            step_status = self._step_limiter.record_step(trace_id)
+
+            if tool_name == self.TOOL_EVALUATE_SLA_CREDIT:
+                return self._execute_evaluate_sla_credit(
+                    trace_id=trace_id,
+                    step_status=step_status,
+                    arguments=arguments,
+                    input_responses=params.input_responses,
+                    request_state=params.request_state,
+                )
+            return self._execute_verify_sla_calculation(
+                trace_id=trace_id,
+                step_status=step_status,
+                arguments=arguments,
+            )
+        except (StepBudgetExceededError, InvalidTraceIdError, ApprovalGateError) as exc:
+            raise MCPError(
+                code=INVALID_PARAMS,
+                message=exc.message,
+                data={"code": str(exc.code), **exc.details},
+            ) from exc
+        except GuardEngineError as exc:
+            structured: dict[str, object] = {
+                "error_code": str(exc.code),
+                "message": exc.message,
+                "details": exc.details,
+            }
+            return types.CallToolResult(
+                is_error=True,
+                content=[types.TextContent(type="text", text=f"[{exc.code}] {exc.message}")],
+                structured_content=structured,
+            )
+
+    def _resolve_observed_uptime(self, arguments: Mapping[str, object]) -> Decimal | None:
+        has_total = "total_minutes" in arguments
+        has_downtime = "downtime_minutes" in arguments
+        if has_total != has_downtime:
+            raise NumericVerificationError(
+                EngineErrorCode.NUMERIC_INVALID_DECIMAL,
+                "Both total_minutes and downtime_minutes must be supplied together",
+            )
+        if not has_total:
+            if "observed_uptime_pct" not in arguments:
+                return None
+            return self._verifier.quantize_pct(
+                self._verifier.parse_strict_decimal(
+                    arguments["observed_uptime_pct"],
+                    "observed_uptime_pct",
+                )
+            )
+
+        computed_uptime = self._verifier.compute_uptime_pct(
+            arguments["total_minutes"],  # type: ignore[arg-type]
+            arguments["downtime_minutes"],  # type: ignore[arg-type]
+        )
+        if "observed_uptime_pct" in arguments:
+            claimed_uptime = self._verifier.quantize_pct(
+                self._verifier.parse_strict_decimal(
+                    arguments["observed_uptime_pct"],
+                    "observed_uptime_pct",
+                )
+            )
+            if claimed_uptime != computed_uptime:
+                raise NumericVerificationError(
+                    EngineErrorCode.NUMERIC_CLAIM_MISMATCH,
+                    "Provided observed_uptime_pct does not match computed uptime percentage",
+                    {
+                        "claimed_uptime_pct": str(claimed_uptime),
+                        "computed_uptime_pct": str(computed_uptime),
+                    },
+                )
+        return computed_uptime
+
+    def _execute_evaluate_sla_credit(
+        self,
+        *,
+        trace_id: str,
+        step_status: StepBudgetStatus,
+        arguments: Mapping[str, object],
+        input_responses: Mapping[str, object] | None,
+        request_state: str | None,
+    ) -> types.CallToolResult | types.InputRequiredResult:
+        raw_policy_id = arguments.get("policy_id", self._config.default_policy_id)
+        if not isinstance(raw_policy_id, str) or not raw_policy_id:
+            raise NumericVerificationError(
+                EngineErrorCode.NUMERIC_INVALID_DECIMAL,
+                "policy_id must be a non-empty string",
+            )
+
+        eval_context: dict[str, object] = dict(arguments)
+        resolved_uptime = self._resolve_observed_uptime(arguments)
+        if resolved_uptime is not None:
+            eval_context["observed_uptime_pct"] = resolved_uptime
+
+        claimed_credit_raw = arguments.get("claimed_credit_usd")
+        decision = self._policy_store.evaluate_claim(
+            policy_id=raw_policy_id,
+            context=eval_context,
+            claimed_credit_usd=claimed_credit_raw,  # type: ignore[arg-type]
+        )
+
+        if self._approval_gate.requires_approval(decision):
+            if input_responses is None and request_state is None:
+                return self._approval_gate.build_input_required_result(
+                    trace_id=trace_id,
+                    tool_name=self.TOOL_EVALUATE_SLA_CREDIT,
+                    arguments=arguments,
+                    decision=decision,
+                )
+
+            verified = self._approval_gate.verify_input_responses(
+                input_responses=input_responses,
+                request_state=request_state,
+                tool_name=self.TOOL_EVALUATE_SLA_CREDIT,
+                arguments=arguments,
+                trace_id=trace_id,
+                expected_net_credit_usd=decision.net_credit_usd,
+            )
+            payload = self._build_decision_payload(
+                trace_id=trace_id,
+                step_status=step_status,
+                decision=decision,
+                observed_uptime_pct=resolved_uptime,
+                executed=verified.approved,
+                outcome_override=(
+                    PolicyDecisionOutcome.ALLOW if verified.approved else PolicyDecisionOutcome.DENY
+                ),
+                reason_override=verified.reason,
+                approver_id=verified.approver_id,
+                approval_verified=True,
+            )
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
+                structured_content=payload,
+                is_error=False,
+            )
+
+        if input_responses is not None or request_state is not None:
+            raise ApprovalResponseInvalidError(
+                MCPGuardErrorCode.APPROVAL_RESPONSE_INVALID,
+                "Unexpected inputResponses or requestState for claim not requiring approval",
+            )
+
+        executed = decision.outcome == PolicyDecisionOutcome.ALLOW
+        payload = self._build_decision_payload(
+            trace_id=trace_id,
+            step_status=step_status,
+            decision=decision,
+            observed_uptime_pct=resolved_uptime,
+            executed=executed,
+        )
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
+            structured_content=payload,
+            is_error=False,
+        )
+
+    def _execute_verify_sla_calculation(
+        self,
+        *,
+        trace_id: str,
+        step_status: StepBudgetStatus,
+        arguments: Mapping[str, object],
+    ) -> types.CallToolResult:
+        observed_uptime = self._resolve_observed_uptime(arguments)
+        if observed_uptime is None:
+            raise NumericVerificationError(
+                EngineErrorCode.NUMERIC_INVALID_DECIMAL,
+                "observed_uptime_pct or (total_minutes and downtime_minutes) is required",
+            )
+
+        for required_key in (
+            "monthly_invoice_usd",
+            "committed_sla_pct",
+            "tier_credit_rate_pct",
+            "max_monthly_cap_pct",
+        ):
+            if required_key not in arguments:
+                raise NumericVerificationError(
+                    EngineErrorCode.NUMERIC_INVALID_DECIMAL,
+                    f"Missing required field '{required_key}'",
+                    {"field": required_key},
+                )
+
+        prior_credits = (
+            self._verifier.parse_strict_decimal(
+                arguments["prior_credits_applied_usd"],
+                "prior_credits_applied_usd",
+            )
+            if "prior_credits_applied_usd" in arguments
+            else self._verifier.ZERO_USD
+        )
+        threshold = (
+            self._verifier.parse_strict_decimal(
+                arguments["approval_threshold_usd"],
+                "approval_threshold_usd",
+            )
+            if "approval_threshold_usd" in arguments
+            else self._config.approval_threshold_usd
+        )
+
+        credit_input = SLACreditInput(
+            monthly_invoice_usd=self._verifier.parse_strict_decimal(
+                arguments["monthly_invoice_usd"],
+                "monthly_invoice_usd",
+            ),
+            observed_uptime_pct=observed_uptime,
+            committed_sla_pct=self._verifier.parse_strict_decimal(
+                arguments["committed_sla_pct"],
+                "committed_sla_pct",
+            ),
+            tier_credit_rate_pct=self._verifier.parse_strict_decimal(
+                arguments["tier_credit_rate_pct"],
+                "tier_credit_rate_pct",
+            ),
+            max_monthly_cap_pct=self._verifier.parse_strict_decimal(
+                arguments["max_monthly_cap_pct"],
+                "max_monthly_cap_pct",
+            ),
+            prior_credits_applied_usd=prior_credits,
+            approval_threshold_usd=threshold,
+        )
+        credit_result = self._verifier.compute_sla_credit(credit_input)
+
+        claimed_verified: str | None = None
+        if "claimed_credit_usd" in arguments and arguments["claimed_credit_usd"] is not None:
+            tolerance = arguments.get("tolerance_usd", "0.00")
+            verified_amt = self._verifier.verify_claimed_amount(
+                arguments["claimed_credit_usd"],  # type: ignore[arg-type]
+                credit_result.net_credit_usd,
+                tolerance,  # type: ignore[arg-type]
+            )
+            claimed_verified = str(verified_amt)
+
+        payload: dict[str, object] = {
+            "trace_id": trace_id,
+            "observed_uptime_pct": str(observed_uptime),
+            "sla_breached": credit_result.sla_breached,
+            "gross_credit_usd": str(credit_result.gross_credit_usd),
+            "net_credit_usd": str(credit_result.net_credit_usd),
+            "max_monthly_cap_usd": str(credit_result.max_monthly_cap_usd),
+            "remaining_cap_usd": str(credit_result.remaining_cap_usd),
+            "capped": credit_result.capped,
+            "requires_human_approval": credit_result.requires_human_approval,
+            "claimed_credit_verified_usd": claimed_verified,
+            "step_budget": {
+                "current_step": step_status.current_step,
+                "max_steps": step_status.max_steps,
+                "remaining_steps": step_status.remaining_steps,
+            },
+        }
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
+            structured_content=payload,
+            is_error=False,
+        )
+
+    @staticmethod
+    def _build_decision_payload(
+        *,
+        trace_id: str,
+        step_status: StepBudgetStatus,
+        decision: PolicyEvaluationDecision,
+        observed_uptime_pct: Decimal | None,
+        executed: bool,
+        outcome_override: PolicyDecisionOutcome | None = None,
+        reason_override: str | None = None,
+        approver_id: str | None = None,
+        approval_verified: bool = False,
+    ) -> dict[str, object]:
+        outcome = outcome_override if outcome_override is not None else decision.outcome
+        payload: dict[str, object] = {
+            "trace_id": trace_id,
+            "policy_id": decision.policy_id,
+            "policy_version": decision.policy_version,
+            "outcome": str(outcome),
+            "executed": executed,
+            "reason": reason_override if reason_override is not None else decision.reason,
+            "matched_rule_id": decision.matched_rule_id,
+            "matched_tier_id": decision.matched_tier_id,
+            "sla_breached": decision.sla_breached,
+            "observed_uptime_pct": (
+                str(observed_uptime_pct) if observed_uptime_pct is not None else None
+            ),
+            "gross_credit_usd": str(decision.gross_credit_usd),
+            "net_credit_usd": str(decision.net_credit_usd),
+            "max_monthly_cap_usd": str(decision.max_monthly_cap_usd),
+            "remaining_cap_usd": str(decision.remaining_cap_usd),
+            "capped": decision.capped,
+            "requires_human_approval": decision.requires_human_approval,
+            "approval_verified": approval_verified,
+            "step_budget": {
+                "current_step": step_status.current_step,
+                "max_steps": step_status.max_steps,
+                "remaining_steps": step_status.remaining_steps,
+            },
+        }
+        if approver_id is not None:
+            payload["approver_id"] = approver_id
+        return payload
+
+
+def create_app(
+    config: MCPServerConfig | None = None,
+    *,
+    policy_store: PolicyStore | None = None,
+    step_limiter: StepLimiter | None = None,
+    approval_gate: StatelessApprovalGate | None = None,
+    verifier: GroundedNumericVerifier | None = None,
+) -> FastAPI:
+    """Create the stateless MCP 2026-07-28 FastAPI Streamable HTTP application."""
+    resolved_config = config if config is not None else MCPServerConfig.from_env()
+    guard = GuardMCPServer(
+        resolved_config,
+        policy_store=policy_store,
+        step_limiter=step_limiter,
+        approval_gate=approval_gate,
+        verifier=verifier,
+    )
+    mcp_http_app = guard.mcp_server.streamable_http_app(
+        streamable_http_path="/mcp",
+        json_response=True,
+        stateless_http=True,
+        max_request_body_size=resolved_config.max_request_body_bytes,
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        async with guard.mcp_server.session_manager.run():
+            yield
+
+    app = FastAPI(
+        title=resolved_config.server_name,
+        version=resolved_config.server_version,
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+
+    @app.get("/healthz")
+    async def healthz() -> dict[str, str]:
+        return {
+            "status": "ok",
+            "protocol_version": resolved_config.SUPPORTED_PROTOCOL_VERSION,
+        }
+
+    app.mount("/", mcp_http_app)
+    app.add_middleware(ProtocolFirewallMiddleware, config=resolved_config)
+    app.state.guard = guard
+    return app

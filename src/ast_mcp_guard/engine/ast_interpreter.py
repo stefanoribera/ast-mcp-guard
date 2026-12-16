@@ -13,6 +13,7 @@ from ast_mcp_guard.engine.errors import (
     NumericVerificationError,
 )
 
+
 class ASTNodeType(StrEnum):
     """Supported node types in deterministic policy ASTs."""
 
