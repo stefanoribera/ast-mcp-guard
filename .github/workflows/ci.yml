@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality-and-evals:
+    name: Quality Gates & Adversarial Replay Evals
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Install pinned Python
+        run: uv python install
+
+      - name: Sync locked dev environment
+        run: uv sync --locked --dev
+
+      - name: Run Ruff lint checks
+        run: uv run ruff check .
+
+      - name: Run Bandit SAST scan
+        run: uv run bandit -r src/
+
+      - name: Run Pytest with branch coverage gate
+        run: uv run pytest --cov=src/ast_mcp_guard --cov-branch --cov-fail-under=85
+
+      - name: Run 30-case Pass^5 replay evaluation suite
+        run: uv run python -m ast_mcp_guard.evals.runner --mode replay
