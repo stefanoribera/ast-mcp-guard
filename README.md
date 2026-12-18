@@ -26,7 +26,7 @@ Enterprise Cloud FinOps agents that evaluate SLA credit and refund claims via ra
 
 - **Zero LLM Math:** All uptime percentages, tier rates, monthly cap clamping, and currency comparisons execute in pure Python `decimal.Decimal` (`ROUND_HALF_UP`) inside `GroundedNumericVerifier`, rejecting wire-level `float` values fail-closed (`parse_float` rejection).
 - **Zero `eval` / `exec`:** Policy eligibility guards, SLA tiers, and escalation thresholds are compiled and validated as depth-bounded JSON ASTs (`max_depth=16`) in `ASTInterpreter`, enforcing strict isolation between `bool`, `int`, and `Decimal`.
-- **Stateless MCP `2026-07-28` Boundary:** A hardened FastAPI + `mcp~=2.3.0` Streamable HTTP server enforces `Origin` allowlisting, `SEP-2243` header/body parity, `SEP-2549` cacheable `tools/list`, bounded per-trace step budgets (`max_steps=5`), and `SEP-2322`/`SEP-2567` Multi-Request Tool Roundtrip (MRTR) HMAC-SHA256 human approval for net credits exceeding `500.00 USD`.
+- **Stateless MCP `2026-07-28` Boundary:** A hardened FastAPI + `mcp~=2.3.0` Streamable HTTP server enforces OAuth 2.1 asymmetric JWT bearer authentication, `Origin`/`Host` allowlisting, `SEP-2243` header/body parity, `SEP-2549` cacheable `tools/list`, bounded per-trace step budgets (`max_steps=5`), and `SEP-2322`/`SEP-2567` Multi-Request Tool Roundtrip (MRTR) URL-mode elicitation sealed by SDK `RequestStateBoundary` (AES-256-GCM) with out-of-band human approval (`POST /approvals/{approval_id}/decision`, separation of duties) for net credits exceeding `500.00 USD`.
 
 ---
 
@@ -77,14 +77,15 @@ Enterprise Cloud FinOps agents that evaluate SLA credit and refund claims via ra
                      | net_credit_usd <= 500.00 USD            | net_credit_usd > 500.00 USD
                      v                                         v
 +-----------------------------------------+  +--------------------------------------+
-| Autonomous Settlement                   |  | Layer 5: StatelessApprovalGate       |
+| Autonomous Settlement                   |  | Layer 5: ApprovalGate & Boundary     |
 | - CallToolResult                        |  |   (SEP-2322 / SEP-2567 MRTR HITL)    |
 | - resultType: "complete"                |  | - InputRequiredResult                |
 | - outcome: allow / deny / no_sla_breach |  | - resultType: "input_required"       |
-+-----------------------------------------+  | - Mints HMAC-SHA256 approval_handle  |
-                                             |   amg_v1.<claims>.<sig> (TTL=300s)   |
-                                             | - Retried call executes ONLY after   |
-                                             |   constant-time inputResponses check |
++-----------------------------------------+  | - Seals v1. AES-256-GCM requestState |
+                                             |   (principal & args-digest bound)    |
+                                             | - URL elicitation + POST /approvals/ |
+                                             |   {approval_id}/decision (sla:approve)
+                                             | - Atomic consume_and_settle (1x use) |
                                              +--------------------------------------+
 ```
 
@@ -97,7 +98,7 @@ Enterprise Cloud FinOps agents that evaluate SLA credit and refund claims via ra
 | **OAuth 2.1 Resource Server (`RFC 9728`)** | Asymmetric JWT bearer auth (`EdDSA`/`ES256`/`RS256` only) on `/mcp`; requires `iss`, `aud` (`validate_token_resource=True`), `exp`, `iat`, `sub`, `tenant_id`, and `sla:evaluate` scope; publishes `/.well-known/oauth-protected-resource/mcp`. | [`auth.py`](src/ast_mcp_guard/mcp/auth.py), [`server.py`](src/ast_mcp_guard/mcp/server.py) | Missing/invalid/`none`/`HS*` tokens return HTTP `401` with `WWW-Authenticate` `resource_metadata`; missing required scope returns HTTP `403`. |
 | **Stateless Core (`2026-07-28`)** | `stateless_http=True`, `json_response=True`, zero `initialize` handshake, zero `Mcp-Session-Id`, zero `GET /sse`, stateless `params._meta` (`io.modelcontextprotocol/protocolVersion`, `io.modelcontextprotocol/clientCapabilities`). | [`server.py`](src/ast_mcp_guard/mcp/server.py), [`protocol_firewall.py`](src/ast_mcp_guard/mcp/protocol_firewall.py) | `GET /sse` and `initialize` return HTTP `404` (`-32601`); `notifications/initialized` returns HTTP `400` (`-32600`); inbound `Mcp-Session-Id` returns HTTP `400` (`SESSION_HEADER_FORBIDDEN`); outbound session headers are stripped. |
 | **`SEP-2243` Header / Body Firewall** | Exact parity between `MCP-Protocol-Version` (`2026-07-28` + `_meta`), `Mcp-Method` (`== body.method`), and `Mcp-Name` (`decode_header_value` Base64-sentinel aware `== params.name`). | [`protocol_firewall.py`](src/ast_mcp_guard/mcp/protocol_firewall.py) | Duplicate routing headers, ASCII control characters, missing headers, or header/body mismatches return HTTP `400` (`HEADER_MISMATCH`, `-32001`) or `-32000` (`UNSUPPORTED_PROTOCOL_VERSION`). |
-| **`SEP-2322` / `SEP-2567` MRTR HMAC Approval Gate** | Credits `> 500.00 USD` pause via `InputRequiredResult` (`resultType: "input_required"`, `ElicitRequestFormParams`) carrying an HMAC-SHA256 `approval_handle` (`amg_v1.<claims>.<sig>`). | [`approval_gate.py`](src/ast_mcp_guard/mcp/approval_gate.py) | Handle binds `trace_id`, `tool_name`, canonical `args_sha256`, `policy_id`, `net_credit_usd`, `iat`, `exp`, and `nonce`. Forged, tampered, mismatched, or expired handles fail closed with `APPROVAL_HANDLE_INVALID` / `APPROVAL_HANDLE_EXPIRED`. |
+| **`SEP-2322` / `SEP-2567` Out-of-Band Approval Gate** | Credits `> 500.00 USD` pause via `InputRequiredResult` (`resultType: "input_required"`, `ElicitRequestURLParams`) with SDK `RequestStateBoundary` sealing `requestState` (`v1.` AES-256-GCM, principal- and args-digest-bound). Human approval is recorded out of band via `POST /approvals/{approval_id}/decision` (`sla:approve` scope, same tenant, `approver_subject != requester_subject`). | [`approval_gate.py`](src/ast_mcp_guard/mcp/approval_gate.py), [`server.py`](src/ast_mcp_guard/mcp/server.py), [`approvals/`](src/ast_mcp_guard/approvals/) | Client `inputResponses` are never trusted for authorization. Tampered/foreign `requestState`, missing/wrong `sla:approve` scope, cross-tenant or self-approval (`403`), replay (`APPROVAL_CONSUMED`), and expired state (`APPROVAL_EXPIRED` / `409`) fail closed; `ApprovalRepository.consume_and_settle` + `CreditLedger` enforce single-use settlement. |
 | **`SEP-2549` Cacheable `tools/list`** | `tools/list` emits explicit `CacheHint` and `ListToolsResult` cache metadata (`ttlMs=300000`, `cacheScope="public"` by default). | [`server.py`](src/ast_mcp_guard/mcp/server.py), [`config.py`](src/ast_mcp_guard/mcp/config.py) | Configurable via `AST_MCP_GUARD_TOOLS_LIST_TTL_MS` and `AST_MCP_GUARD_TOOLS_LIST_CACHE_SCOPE` (`public` \| `private`); invalid values fail fast at startup (`CONFIG_INVALID_VALUE`). |
 | **`Origin` & `Host` Validation** | Explicit `Origin` and DNS-rebinding `Host` allowlists (`TransportSecuritySettings`) matching scheme, host, and optional port wildcard (`:*`). | [`protocol_firewall.py`](src/ast_mcp_guard/mcp/protocol_firewall.py), [`server.py`](src/ast_mcp_guard/mcp/server.py), [`config.py`](src/ast_mcp_guard/mcp/config.py) | Rejects `*`, `Origin: null`, duplicate `Origin` headers, control chars, and non-allowlisted origins with HTTP `403` (`ORIGIN_FORBIDDEN`), and disallowed `Host` headers with HTTP `421`. |
 
@@ -179,6 +180,28 @@ print(f"export DEV_BEARER_TOKEN={tok!r}")
 
 ---
 
+## Security
+
+An independent security & engineering audit was conducted against commit `74381a6` and is published in full in [`docs/security/AUDIT-2026-12.md`](docs/security/AUDIT-2026-12.md), with the remediation design documented in [`docs/security/REMEDIATION-PLAN.md`](docs/security/REMEDIATION-PLAN.md) and [`docs/adr/0001-trust-boundary-and-out-of-band-approval.md`](docs/adr/0001-trust-boundary-and-out-of-band-approval.md).
+
+### Trust Boundary & Remediated Critical Findings (`C1`–`C4`)
+
+All four Critical audit findings (`C1`–`C4`) have been remediated and verified by the 21-test regression suite in [`tests/security/`](tests/security/):
+
+- **`C1` — Out-of-Band Human Approval (`FIXED`):** Replaced self-issuable HMAC handles with the MCP SDK's `RequestStateBoundary` (`v1.` AES-256-GCM principal- and argument-bound `requestState`), URL-mode elicitation (`ElicitRequestURLParams`), and an authenticated out-of-band approver endpoint (`POST /approvals/{approval_id}/decision` requiring `sla:approve`, tenant match, and `approver_subject != requester_subject`), consumed atomically once via `consume_and_settle`.
+- **`C2` — Atomic Settlement Idempotency & Ledger-Backed Cap (`FIXED`):** Added `CreditLedger` (`InMemoryCreditLedger` / `PostgresCreditLedger`) enforcing `UNIQUE (account_id, incident_id, billing_period)` and computing monthly `prior_credits_applied_usd` exclusively from settled ledger rows before returning `executed: true`.
+- **`C3` — Server-Side `FactsProvider` & Closed Tool Schema (`FIXED`):** Restricted `evaluate_sla_credit` to strict identifier-only arguments (`EvaluateSlaCreditArgs`, `extra="forbid"`, `additionalProperties: false`), loading account standing, tier, incident verification/cause/minutes, and invoice totals server-side with uniform `FACTS_NOT_FOUND` responses across missing and foreign-tenant accounts.
+- **`C4` — OAuth 2.1 Resource Server & Host Protection (`FIXED`):** Enforced asymmetric JWT bearer verification (`EdDSA`/`ES256`/`RS256` via `JWTAccessTokenVerifier`, requiring `iss`, `aud`, `exp`, `iat`, `sub`, `tenant_id`, and `sla:evaluate`), RFC 9728 metadata, `AST_MCP_GUARD_REQUIRE_ORIGIN` env support, and `TransportSecuritySettings` Host/Origin DNS-rebinding protection.
+
+### Known Limitations & Next Security Backlog
+
+Remaining High and Medium findings from [`docs/security/AUDIT-2026-12.md`](docs/security/AUDIT-2026-12.md) are tracked openly for follow-up remediation:
+
+- **High:** `H1` (`PARTIAL` — convert policy/DB `outage_cause` denylist to an NFKC-normalized allowlist), `H2` (`PARTIAL` — log `execution_audit_log` rows for non-settlement outcomes and add hash chaining), `H3` (`OPEN` — replace LRU `StepLimiter` eviction with TTL + fail-closed capacity and `(principal, trace_id)` distributed keying).
+- **Medium:** `M1` (`OPEN` — bounded `localcontext` and `MAX_USD` traps for `Decimal` overflow/invalid operations on `verify_sla_calculation` and AST arithmetic), `M3` (`OPEN` — ASCII regex hardening in `parse_strict_decimal`), `M4` (`PARTIAL` — strict Pydantic `extra="forbid"` input model for `verify_sla_calculation`), `M5` (`OPEN` — remove client-supplied `approval_threshold_usd` and cap `tolerance_usd` in `verify_sla_calculation`), `M6` (`OPEN` — template-based or broad NFKC + typed narrative scalar grounding wired into MCP).
+
+---
+
 ## Quickstart
 
 ### 1. 60-Second Zero-DB Quickstart
@@ -233,7 +256,7 @@ curl -fsS -X POST http://localhost:8000/mcp \
   }'
 ```
 
-The server returns HTTP `200` with `resultType: "complete"`, `outcome: "allow"`, `observed_uptime_pct: "99.8611"`, and `net_credit_usd: "400.00"`. Evaluating `acct_DEMO00002` / `inc_DEMO00002` (`$5,000.00` invoice) yields `net_credit_usd: "1000.00"` (`> 500.00 USD`), returning `resultType: "input_required"` with an HMAC-signed `approval_handle` (`amg_v1.<claims>.<sig>`).
+The server returns HTTP `200` with `resultType: "complete"`, `outcome: "allow"`, `observed_uptime_pct: "99.8611"`, and `net_credit_usd: "400.00"`. Evaluating `acct_DEMO00002` / `inc_DEMO00002` (`$5,000.00` invoice) yields `net_credit_usd: "1000.00"` (`> 500.00 USD`), returning `resultType: "input_required"` with a `RequestStateBoundary`-sealed `v1.` `requestState` and URL-mode elicitation pointing to `/approvals/{approval_id}` (authorized out of band via `POST /approvals/{approval_id}/decision`).
 
 ### 2. Docker Compose + PostgreSQL 18 Quickstart
 
@@ -247,7 +270,7 @@ cp .env.example .env
 #    - AST_MCP_GUARD_HMAC_SECRET (>= 32 bytes)
 #    - AST_MCP_GUARD_OAUTH_ISSUER & AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM
 #    - POSTGRES_PASSWORD
-#    - AST_MCP_GUARD_POSTGRES_DSN (postgresql://finops_guard_app:<password>@postgres:5432/ast_mcp_guard)
+#    - AST_MCP_GUARD_POSTGRES_DSN (postgresql://ast_guard_app:<password>@postgres:5432/ast_mcp_guard)
 
 # 3. Boot PostgreSQL 18 (auto-seeded via db/01_policy_schema.sql) and the guarded MCP server
 docker compose up -d --build
