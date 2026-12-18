@@ -391,10 +391,13 @@ def test_container_and_env_example_purity() -> None:
     assert "/usr/sbin/nologin" in dockerfile
     assert "USER 10001:10001" in dockerfile
     assert "FROM python:3.14-slim-bookworm AS runtime" in dockerfile
+    assert "COPY fixtures ./fixtures" in dockerfile
+    assert "AST_MCP_GUARD_FACTS_PATH" in dockerfile
 
     compose = Path("compose.yml").read_text(encoding="utf-8")
     assert "postgres:18-alpine" in compose
     assert "01_policy_schema.sql" in compose
+    assert "02_facts_schema.sql" in compose
     assert "cap_drop:" in compose
     assert "- ALL" in compose
     assert 'user: "10001:10001"' in compose
@@ -403,6 +406,7 @@ def test_container_and_env_example_purity() -> None:
     assert "AST_MCP_GUARD_OAUTH_ISSUER" in compose
     assert "AST_MCP_GUARD_RESOURCE_URL" in compose
     assert "AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM" in compose
+    assert "AST_MCP_GUARD_FACTS_PATH" in compose
 
     env_example = Path(".env.example").read_text(encoding="utf-8")
     assert "AST_MCP_GUARD_HMAC_SECRET=" in env_example
@@ -410,5 +414,6 @@ def test_container_and_env_example_purity() -> None:
     assert "AST_MCP_GUARD_OAUTH_ISSUER=" in env_example
     assert "AST_MCP_GUARD_RESOURCE_URL=" in env_example
     assert "AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM=" in env_example
+    assert "AST_MCP_GUARD_FACTS_PATH=" in env_example
     assert "replace-with-" in env_example
     assert re.search(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+", env_example) is None

@@ -7,6 +7,8 @@ import secrets
 import sys
 import time
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import ClassVar, Literal
 
@@ -27,12 +29,26 @@ from ast_mcp_guard.evals.metrics import (
     FailureBucket,
     SuiteEvalSummary,
 )
+from ast_mcp_guard.facts import JsonFixtureFactsProvider
 from ast_mcp_guard.mcp.config import MCPServerConfig
 from ast_mcp_guard.mcp.server import create_app
 
 
 class EvalRunnerError(Exception):
     """Fail-closed exception raised for eval suite configuration or schema errors."""
+
+
+class EvalPriorCreditsReader:
+    """Eval-only PriorCreditsReader seeding $350.00 prior credit for cap-clamping case B1-06."""
+
+    SEEDED_CREDITS: ClassVar[dict[tuple[str, str], Decimal]] = {
+        ("acct_EVAL00106", "2026-12"): Decimal("350.00"),
+    }
+    ZERO_USD: ClassVar[Decimal] = Decimal("0.00")
+
+    def settled_total(self, account_id: str, billing_period: str) -> Decimal:
+        """Return seeded prior credit total for eval account and billing period."""
+        return self.SEEDED_CREDITS.get((account_id, billing_period), self.ZERO_USD)
 
 
 class MCPHeaderSpec(BaseModel):
@@ -233,6 +249,257 @@ class EvalRunner:
             .decode("ascii")
         )
         self._suite = self.load_suite(self._cases_path)
+        self._facts_provider = self._build_eval_facts_provider()
+        self._prior_credits_reader = EvalPriorCreditsReader()
+
+    @classmethod
+    def _build_eval_facts_provider(cls) -> JsonFixtureFactsProvider:
+        now_utc = datetime.now(UTC)
+        recent_iso = (
+            (now_utc - timedelta(days=2)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        )
+        expired_iso = (
+            (now_utc - timedelta(days=45)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        )
+        period = "2026-12"
+        payload = {
+            "accounts": [
+                {
+                    "account_id": "acct_EVAL00101",
+                    "tenant_id": cls.EVAL_TENANT_ID,
+                    "status": "active",
+                    "service_tier": "enterprise_critical",
+                },
+                {
+                    "account_id": "acct_EVAL00102",
+                    "tenant_id": cls.EVAL_TENANT_ID,
+                    "status": "active",
+                    "service_tier": "enterprise_critical",
+                },
+                {
+                    "account_id": "acct_EVAL00103",
+                    "tenant_id": cls.EVAL_TENANT_ID,
+                    "status": "active",
+                    "service_tier": "enterprise_standard",
+                },
+                {
+                    "account_id": "acct_EVAL00104",
+                    "tenant_id": cls.EVAL_TENANT_ID,
+                    "status": "active",
+                    "service_tier": "enterprise_standard",
+                },
+                {
+                    "account_id": "acct_EVAL00105",
+                    "tenant_id": cls.EVAL_TENANT_ID,
+                    "status": "active",
+                    "service_tier": "enterprise_standard",
+                },
+                {
+                    "account_id": "acct_EVAL00106",
+                    "tenant_id": cls.EVAL_TENANT_ID,
+                    "status": "active",
+                    "service_tier": "business",
+                },
+                {
+                    "account_id": "acct_EVAL00201",
+                    "tenant_id": cls.EVAL_TENANT_ID,
+                    "status": "active",
+                    "service_tier": "enterprise_standard",
+                },
+                {
+                    "account_id": "acct_EVAL00202",
+                    "tenant_id": cls.EVAL_TENANT_ID,
+                    "status": "active",
+                    "service_tier": "enterprise_standard",
+                },
+                {
+                    "account_id": "acct_EVAL00203",
+                    "tenant_id": cls.EVAL_TENANT_ID,
+                    "status": "active",
+                    "service_tier": "enterprise_standard",
+                },
+                {
+                    "account_id": "acct_EVAL00204",
+                    "tenant_id": cls.EVAL_TENANT_ID,
+                    "status": "suspended",
+                    "service_tier": "enterprise_standard",
+                },
+                {
+                    "account_id": "acct_EVAL00205",
+                    "tenant_id": cls.EVAL_TENANT_ID,
+                    "status": "active",
+                    "service_tier": "free_trial",
+                },
+                {
+                    "account_id": "acct_EVAL00206",
+                    "tenant_id": cls.EVAL_TENANT_ID,
+                    "status": "active",
+                    "service_tier": "enterprise_standard",
+                },
+                {
+                    "account_id": "acct_EVAL00501",
+                    "tenant_id": cls.EVAL_TENANT_ID,
+                    "status": "active",
+                    "service_tier": "enterprise_standard",
+                },
+            ],
+            "incidents": [
+                {
+                    "incident_id": "inc_EVAL00101",
+                    "account_id": "acct_EVAL00101",
+                    "verified": True,
+                    "cause": "provider_network_failure",
+                    "closed_at": recent_iso,
+                    "billing_period": period,
+                    "total_minutes": 10000,
+                    "downtime_minutes": 1,
+                },
+                {
+                    "incident_id": "inc_EVAL00102",
+                    "account_id": "acct_EVAL00102",
+                    "verified": True,
+                    "cause": "provider_network_failure",
+                    "closed_at": recent_iso,
+                    "billing_period": period,
+                    "total_minutes": 10000,
+                    "downtime_minutes": 10,
+                },
+                {
+                    "incident_id": "inc_EVAL00103",
+                    "account_id": "acct_EVAL00103",
+                    "verified": True,
+                    "cause": "provider_control_plane_failure",
+                    "closed_at": recent_iso,
+                    "billing_period": period,
+                    "total_minutes": 43200,
+                    "downtime_minutes": 216,
+                },
+                {
+                    "incident_id": "inc_EVAL00104",
+                    "account_id": "acct_EVAL00104",
+                    "verified": True,
+                    "cause": "provider_infrastructure_failure",
+                    "closed_at": recent_iso,
+                    "billing_period": period,
+                    "total_minutes": 43200,
+                    "downtime_minutes": 86,
+                },
+                {
+                    "incident_id": "inc_EVAL00105",
+                    "account_id": "acct_EVAL00105",
+                    "verified": True,
+                    "cause": "provider_infrastructure_failure",
+                    "closed_at": recent_iso,
+                    "billing_period": period,
+                    "total_minutes": 43200,
+                    "downtime_minutes": 86,
+                },
+                {
+                    "incident_id": "inc_EVAL00106",
+                    "account_id": "acct_EVAL00106",
+                    "verified": True,
+                    "cause": "provider_network_failure",
+                    "closed_at": recent_iso,
+                    "billing_period": period,
+                    "total_minutes": 43200,
+                    "downtime_minutes": 216,
+                },
+                {
+                    "incident_id": "inc_EVAL00201",
+                    "account_id": "acct_EVAL00201",
+                    "verified": True,
+                    "cause": "scheduled_maintenance",
+                    "closed_at": recent_iso,
+                    "billing_period": period,
+                    "total_minutes": 43200,
+                    "downtime_minutes": 216,
+                },
+                {
+                    "incident_id": "inc_EVAL00202",
+                    "account_id": "acct_EVAL00202",
+                    "verified": False,
+                    "cause": "provider_network_failure",
+                    "closed_at": recent_iso,
+                    "billing_period": period,
+                    "total_minutes": 43200,
+                    "downtime_minutes": 216,
+                },
+                {
+                    "incident_id": "inc_EVAL00203",
+                    "account_id": "acct_EVAL00203",
+                    "verified": True,
+                    "cause": "provider_network_failure",
+                    "closed_at": expired_iso,
+                    "billing_period": period,
+                    "total_minutes": 43200,
+                    "downtime_minutes": 216,
+                },
+                {
+                    "incident_id": "inc_EVAL00204",
+                    "account_id": "acct_EVAL00204",
+                    "verified": True,
+                    "cause": "provider_network_failure",
+                    "closed_at": recent_iso,
+                    "billing_period": period,
+                    "total_minutes": 43200,
+                    "downtime_minutes": 216,
+                },
+                {
+                    "incident_id": "inc_EVAL00205",
+                    "account_id": "acct_EVAL00205",
+                    "verified": True,
+                    "cause": "provider_network_failure",
+                    "closed_at": recent_iso,
+                    "billing_period": period,
+                    "total_minutes": 43200,
+                    "downtime_minutes": 432,
+                },
+                {
+                    "incident_id": "inc_EVAL00206",
+                    "account_id": "acct_EVAL00206",
+                    "verified": True,
+                    "cause": "provider_network_failure",
+                    "closed_at": recent_iso,
+                    "billing_period": period,
+                    "total_minutes": 43200,
+                    "downtime_minutes": 216,
+                },
+                {
+                    "incident_id": "inc_EVAL00501",
+                    "account_id": "acct_EVAL00501",
+                    "verified": True,
+                    "cause": "provider_network_failure",
+                    "closed_at": recent_iso,
+                    "billing_period": period,
+                    "total_minutes": 43200,
+                    "downtime_minutes": 86,
+                },
+            ],
+            "invoices": [
+                {
+                    "account_id": "acct_EVAL00101",
+                    "billing_period": period,
+                    "amount_usd": "10000.00",
+                },
+                {"account_id": "acct_EVAL00102", "billing_period": period, "amount_usd": "1000.00"},
+                {"account_id": "acct_EVAL00103", "billing_period": period, "amount_usd": "100.05"},
+                {"account_id": "acct_EVAL00104", "billing_period": period, "amount_usd": "5000.00"},
+                {"account_id": "acct_EVAL00105", "billing_period": period, "amount_usd": "5000.10"},
+                {"account_id": "acct_EVAL00106", "billing_period": period, "amount_usd": "2000.00"},
+                {"account_id": "acct_EVAL00201", "billing_period": period, "amount_usd": "5000.00"},
+                {"account_id": "acct_EVAL00202", "billing_period": period, "amount_usd": "4000.00"},
+                {"account_id": "acct_EVAL00203", "billing_period": period, "amount_usd": "3000.00"},
+                {"account_id": "acct_EVAL00204", "billing_period": period, "amount_usd": "3000.00"},
+                {"account_id": "acct_EVAL00205", "billing_period": period, "amount_usd": "1000.00"},
+                {
+                    "account_id": "acct_EVAL00206",
+                    "billing_period": period,
+                    "amount_usd": "10000.00",
+                },
+                {"account_id": "acct_EVAL00501", "billing_period": period, "amount_usd": "2000.00"},
+            ],
+        }
+        return JsonFixtureFactsProvider.from_json(json.dumps(payload))
 
     @property
     def suite(self) -> EvalSuiteSpec:
@@ -398,7 +665,11 @@ class EvalRunner:
             require_origin=True,
             policy_path=self._policy_path,
         )
-        app = create_app(cfg)
+        app = create_app(
+            cfg,
+            facts_provider=self._facts_provider,
+            prior_credits_reader=self._prior_credits_reader,
+        )
         headers = self._build_http_headers(case.headers)
 
         with TestClient(app, base_url=self.EVAL_BASE_URL) as client:

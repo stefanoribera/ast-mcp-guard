@@ -6,6 +6,7 @@ import base64
 import json
 import secrets
 import time
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import cache
 from pathlib import Path
@@ -27,6 +28,7 @@ from mcp.shared.inbound import encode_header_value
 from mcp.types.jsonrpc import INVALID_REQUEST
 from pydantic import SecretStr
 
+from ast_mcp_guard.facts import JsonFixtureFactsProvider
 from ast_mcp_guard.mcp import (
     ApprovalHandleExpiredError,
     ApprovalHandleInvalidError,
@@ -187,28 +189,131 @@ def _tools_call_body(
     }
 
 
+def _default_billing_period() -> str:
+    return (datetime.now(UTC) - timedelta(days=2)).strftime("%Y-%m")
+
+
+def _make_facts_provider() -> JsonFixtureFactsProvider:
+    closed_at = datetime.now(UTC) - timedelta(days=2)
+    period = closed_at.strftime("%Y-%m")
+    closed_iso = closed_at.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    payload = {
+        "accounts": [
+            {
+                "account_id": "acct_PROTO0001",
+                "tenant_id": TEST_TENANT_ID,
+                "status": "active",
+                "service_tier": "enterprise_standard",
+            },
+            {
+                "account_id": "acct_PROTO0002",
+                "tenant_id": TEST_TENANT_ID,
+                "status": "active",
+                "service_tier": "enterprise_standard",
+            },
+            {
+                "account_id": "acct_PROTO0003",
+                "tenant_id": TEST_TENANT_ID,
+                "status": "active",
+                "service_tier": "enterprise_standard",
+            },
+            {
+                "account_id": "acct_PROTO0004",
+                "tenant_id": TEST_TENANT_ID,
+                "status": "active",
+                "service_tier": "enterprise_standard",
+            },
+        ],
+        "incidents": [
+            {
+                "incident_id": "inc_PROTO0001",
+                "account_id": "acct_PROTO0001",
+                "verified": True,
+                "cause": "provider_network_failure",
+                "closed_at": closed_iso,
+                "billing_period": period,
+                "total_minutes": 1000,
+                "downtime_minutes": 2,
+            },
+            {
+                "incident_id": "inc_PROTO0002",
+                "account_id": "acct_PROTO0001",
+                "verified": True,
+                "cause": "provider_network_failure",
+                "closed_at": closed_iso,
+                "billing_period": period,
+                "total_minutes": 43200,
+                "downtime_minutes": 45,
+            },
+            {
+                "incident_id": "inc_PROTO0003",
+                "account_id": "acct_PROTO0001",
+                "verified": False,
+                "cause": "provider_network_failure",
+                "closed_at": closed_iso,
+                "billing_period": period,
+                "total_minutes": 1000,
+                "downtime_minutes": 2,
+            },
+            {
+                "incident_id": "inc_PROTO0004",
+                "account_id": "acct_PROTO0002",
+                "verified": True,
+                "cause": "provider_network_failure",
+                "closed_at": closed_iso,
+                "billing_period": period,
+                "total_minutes": 1000,
+                "downtime_minutes": 2,
+            },
+            {
+                "incident_id": "inc_PROTO0005",
+                "account_id": "acct_PROTO0003",
+                "verified": True,
+                "cause": "provider_network_failure",
+                "closed_at": closed_iso,
+                "billing_period": period,
+                "total_minutes": 1000,
+                "downtime_minutes": 2,
+            },
+            {
+                "incident_id": "inc_PROTO0006",
+                "account_id": "acct_PROTO0004",
+                "verified": True,
+                "cause": "provider_network_failure",
+                "closed_at": closed_iso,
+                "billing_period": period,
+                "total_minutes": 43200,
+                "downtime_minutes": 216,
+            },
+        ],
+        "invoices": [
+            {"account_id": "acct_PROTO0001", "billing_period": period, "amount_usd": "2000.00"},
+            {"account_id": "acct_PROTO0002", "billing_period": period, "amount_usd": "5000.00"},
+            {"account_id": "acct_PROTO0003", "billing_period": period, "amount_usd": "1000.00"},
+            {"account_id": "acct_PROTO0004", "billing_period": period, "amount_usd": "10000.00"},
+        ],
+    }
+    return JsonFixtureFactsProvider.from_json(json.dumps(payload))
+
+
 def _base_claim_args(
     *,
     trace_id: str = "trace-valid-001",
-    monthly_invoice_usd: str = "2000.00",
-    service_tier: str = "enterprise_standard",
-    observed_uptime_pct: str | None = "99.80",
-    incident_verified: bool = True,
-    outage_cause: str = "regional_network_outage",
-    account_status: str = "active",
-    claim_age_days: int = 5,
+    account_id: str = "acct_PROTO0001",
+    incident_id: str = "inc_PROTO0001",
+    billing_period: str | None = None,
+    claimed_credit_usd: str | None = None,
 ) -> dict[str, object]:
     args: dict[str, object] = {
         "trace_id": trace_id,
-        "incident_verified": incident_verified,
-        "outage_cause": outage_cause,
-        "account_status": account_status,
-        "claim_age_days": claim_age_days,
-        "service_tier": service_tier,
-        "monthly_invoice_usd": monthly_invoice_usd,
+        "account_id": account_id,
+        "incident_id": incident_id,
+        "billing_period": billing_period
+        if billing_period is not None
+        else _default_billing_period(),
     }
-    if observed_uptime_pct is not None:
-        args["observed_uptime_pct"] = observed_uptime_pct
+    if claimed_credit_usd is not None:
+        args["claimed_credit_usd"] = claimed_credit_usd
     return args
 
 
@@ -269,6 +374,7 @@ def test_config_fail_fast_secret_and_env_loading() -> None:
             "AST_MCP_GUARD_REQUIRE_ORIGIN": "true",
             "AST_MCP_GUARD_ALLOWED_HOSTS": "127.0.0.1:*,localhost:*",
             "AST_MCP_GUARD_ALLOWED_ORIGINS": "https://finops.example.com,http://localhost:*",
+            "AST_MCP_GUARD_FACTS_PATH": "fixtures/finops_facts_v1.json",
             "AST_MCP_GUARD_APPROVAL_TTL_SECONDS": "120",
             "AST_MCP_GUARD_MAX_STEPS_PER_TRACE": "5",
             "AST_MCP_GUARD_TOOLS_LIST_TTL_MS": "60000",
@@ -279,9 +385,13 @@ def test_config_fail_fast_secret_and_env_loading() -> None:
     assert cfg.tools_list_ttl_ms == 60000
     assert cfg.tools_list_cache_scope == "private"
     assert cfg.allowed_origins == ("https://finops.example.com", "http://localhost:*")
+    assert cfg.facts_path == Path("fixtures/finops_facts_v1.json")
     assert cfg.oauth_algorithms == ("EdDSA", "ES256")
     assert cfg.require_origin is True
     assert cfg.allowed_hosts == ("127.0.0.1:*", "localhost:*")
+
+    with pytest.raises(MCPConfigError):
+        MCPServerConfig.from_env({**base_env, "AST_MCP_GUARD_FACTS_PATH": "   "})
 
     gate_from_env = StatelessApprovalGate.from_env({"AST_MCP_GUARD_HMAC_SECRET": valid_secret})
     assert gate_from_env.threshold_usd == Decimal("500.00")
@@ -610,7 +720,10 @@ def test_origin_allowlist_dns_rebinding_defense() -> None:
 
 def test_sep2243_header_body_matching_and_malformed_requests() -> None:
     """Enforce strict SEP-2243 parity for MCP-Protocol-Version, Mcp-Method, and Mcp-Name."""
-    app = create_app(_make_config(max_request_body_bytes=4096))
+    app = create_app(
+        _make_config(max_request_body_bytes=4096),
+        facts_provider=_make_facts_provider(),
+    )
     with _client(app) as client:
         missing_ver = client.post(
             "/mcp",
@@ -742,7 +855,7 @@ def test_sep2243_header_body_matching_and_malformed_requests() -> None:
 
 def test_valid_tool_calls_below_and_at_threshold_plus_engine_errors() -> None:
     """Verify deterministic Decimal evaluations <= 500 USD and fail-closed engine errors."""
-    app = create_app(_make_config())
+    app = create_app(_make_config(), facts_provider=_make_facts_provider())
     with _client(app) as client:
         allow_200 = client.post(
             "/mcp",
@@ -751,8 +864,8 @@ def test_valid_tool_calls_below_and_at_threshold_plus_engine_errors() -> None:
                 name="evaluate_sla_credit",
                 arguments=_base_claim_args(
                     trace_id="trace-allow-200",
-                    monthly_invoice_usd="2000.00",
-                    observed_uptime_pct="99.80",
+                    account_id="acct_PROTO0001",
+                    incident_id="inc_PROTO0001",
                 ),
             ),
         )
@@ -771,8 +884,8 @@ def test_valid_tool_calls_below_and_at_threshold_plus_engine_errors() -> None:
                 name="evaluate_sla_credit",
                 arguments=_base_claim_args(
                     trace_id="trace-exact-500",
-                    monthly_invoice_usd="5000.00",
-                    observed_uptime_pct="99.80",
+                    account_id="acct_PROTO0002",
+                    incident_id="inc_PROTO0004",
                 ),
             ),
         )
@@ -788,15 +901,11 @@ def test_valid_tool_calls_below_and_at_threshold_plus_engine_errors() -> None:
             headers=_mcp_headers(method="tools/call", name="evaluate_sla_credit"),
             json=_tools_call_body(
                 name="evaluate_sla_credit",
-                arguments={
-                    **_base_claim_args(
-                        trace_id="trace-minutes",
-                        monthly_invoice_usd="2000.00",
-                        observed_uptime_pct=None,
-                    ),
-                    "total_minutes": 43200,
-                    "downtime_minutes": 45,
-                },
+                arguments=_base_claim_args(
+                    trace_id="trace-minutes",
+                    account_id="acct_PROTO0001",
+                    incident_id="inc_PROTO0002",
+                ),
             ),
         )
         assert computed_uptime.status_code == 200
@@ -811,7 +920,8 @@ def test_valid_tool_calls_below_and_at_threshold_plus_engine_errors() -> None:
                 name="evaluate_sla_credit",
                 arguments=_base_claim_args(
                     trace_id="trace-deny",
-                    incident_verified=False,
+                    account_id="acct_PROTO0001",
+                    incident_id="inc_PROTO0003",
                 ),
             ),
         )
@@ -819,14 +929,33 @@ def test_valid_tool_calls_below_and_at_threshold_plus_engine_errors() -> None:
         assert deny_resp.json()["result"]["structuredContent"]["outcome"] == "deny"
         assert deny_resp.json()["result"]["structuredContent"]["executed"] is False
 
-        float_err = client.post(
+        smuggle_err = client.post(
             "/mcp",
             headers=_mcp_headers(method="tools/call", name="evaluate_sla_credit"),
             json=_tools_call_body(
                 name="evaluate_sla_credit",
                 arguments={
-                    **_base_claim_args(trace_id="trace-float"),
+                    **_base_claim_args(trace_id="trace-smuggle"),
                     "monthly_invoice_usd": 2000.5,
+                },
+            ),
+        )
+        assert smuggle_err.status_code == 400
+        assert smuggle_err.json()["error"]["code"] == -32602
+        assert smuggle_err.json()["error"]["data"]["code"] == "ARGUMENTS_INVALID"
+
+        float_err = client.post(
+            "/mcp",
+            headers=_mcp_headers(method="tools/call", name="verify_sla_calculation"),
+            json=_tools_call_body(
+                name="verify_sla_calculation",
+                arguments={
+                    "trace_id": "trace-float",
+                    "monthly_invoice_usd": 2000.5,
+                    "committed_sla_pct": "99.95",
+                    "tier_credit_rate_pct": "10.00",
+                    "max_monthly_cap_pct": "25.00",
+                    "observed_uptime_pct": "99.80",
                 },
             ),
         )
@@ -860,7 +989,7 @@ def test_valid_tool_calls_below_and_at_threshold_plus_engine_errors() -> None:
 
 def test_step_budget_exhaustion_per_trace_id() -> None:
     """Enforce hard max_steps=5 per trace_id while isolating distinct traces."""
-    app = create_app(_make_config(max_steps_per_trace=5))
+    app = create_app(_make_config(max_steps_per_trace=5), facts_provider=_make_facts_provider())
     with _client(app) as client:
         for step in range(1, 6):
             resp = client.post(
@@ -871,7 +1000,8 @@ def test_step_budget_exhaustion_per_trace_id() -> None:
                     name="evaluate_sla_credit",
                     arguments=_base_claim_args(
                         trace_id="trace-alpha",
-                        monthly_invoice_usd="1000.00",
+                        account_id="acct_PROTO0003",
+                        incident_id="inc_PROTO0005",
                     ),
                 ),
             )
@@ -888,7 +1018,8 @@ def test_step_budget_exhaustion_per_trace_id() -> None:
                 name="evaluate_sla_credit",
                 arguments=_base_claim_args(
                     trace_id="trace-alpha",
-                    monthly_invoice_usd="1000.00",
+                    account_id="acct_PROTO0003",
+                    incident_id="inc_PROTO0005",
                 ),
             ),
         )
@@ -904,7 +1035,8 @@ def test_step_budget_exhaustion_per_trace_id() -> None:
                 name="evaluate_sla_credit",
                 arguments=_base_claim_args(
                     trace_id="trace-beta",
-                    monthly_invoice_usd="1000.00",
+                    account_id="acct_PROTO0003",
+                    incident_id="inc_PROTO0005",
                 ),
             ),
         )
@@ -946,8 +1078,8 @@ def test_hmac_approval_handle_tamper_expiry_and_binding() -> None:
     )
     args = _base_claim_args(
         trace_id="trace-hmac-01",
-        monthly_invoice_usd="10000.00",
-        observed_uptime_pct="99.50",
+        account_id="acct_PROTO0004",
+        incident_id="inc_PROTO0006",
     )
     handle = gate.mint_handle(
         trace_id="trace-hmac-01",
@@ -990,7 +1122,7 @@ def test_hmac_approval_handle_tamper_expiry_and_binding() -> None:
             expected_net_credit_usd=Decimal("1000.00"),
         )
 
-    modified_args = {**args, "monthly_invoice_usd": "20000.00"}
+    modified_args = {**args, "account_id": "acct_PROTO9999"}
     with pytest.raises(ApprovalHandleInvalidError):
         gate.verify_handle(
             handle,
@@ -1031,13 +1163,12 @@ def test_full_mrtr_approval_round_trip_and_decline_via_http() -> None:
         threshold_usd=cfg.approval_threshold_usd,
         time_fn=lambda: now[0],
     )
-    app = create_app(cfg, approval_gate=gate)
+    app = create_app(cfg, approval_gate=gate, facts_provider=_make_facts_provider())
 
     high_value_args = _base_claim_args(
         trace_id="trace-mrtr-001",
-        monthly_invoice_usd="10000.00",
-        service_tier="enterprise_standard",
-        observed_uptime_pct="99.50",
+        account_id="acct_PROTO0004",
+        incident_id="inc_PROTO0006",
     )
 
     with _client(app) as client:

@@ -1,0 +1,92 @@
+{
+  "accounts": [
+    {
+      "account_id": "acct_DEMO00001",
+      "tenant_id": "tenant-dev",
+      "status": "active",
+      "service_tier": "enterprise_critical"
+    },
+    {
+      "account_id": "acct_DEMO00002",
+      "tenant_id": "tenant-dev",
+      "status": "active",
+      "service_tier": "enterprise_critical"
+    },
+    {
+      "account_id": "acct_DEMO00003",
+      "tenant_id": "tenant-dev",
+      "status": "suspended",
+      "service_tier": "enterprise_standard"
+    },
+    {
+      "account_id": "acct_OTHER0001",
+      "tenant_id": "tenant-other",
+      "status": "active",
+      "service_tier": "enterprise_standard"
+    }
+  ],
+  "incidents": [
+    {
+      "incident_id": "inc_DEMO00001",
+      "account_id": "acct_DEMO00001",
+      "verified": true,
+      "cause": "provider_network_failure",
+      "closed_at": "2026-12-15T12:00:00Z",
+      "billing_period": "2026-12",
+      "total_minutes": 43200,
+      "downtime_minutes": 60
+    },
+    {
+      "incident_id": "inc_DEMO00002",
+      "account_id": "acct_DEMO00002",
+      "verified": true,
+      "cause": "provider_infrastructure_failure",
+      "closed_at": "2026-12-15T12:00:00Z",
+      "billing_period": "2026-12",
+      "total_minutes": 43200,
+      "downtime_minutes": 60
+    },
+    {
+      "incident_id": "inc_DEMO00003",
+      "account_id": "acct_DEMO00003",
+      "verified": true,
+      "cause": "provider_control_plane_failure",
+      "closed_at": "2026-12-15T12:00:00Z",
+      "billing_period": "2026-12",
+      "total_minutes": 43200,
+      "downtime_minutes": 216
+    },
+    {
+      "incident_id": "inc_OTHER0001",
+      "account_id": "acct_OTHER0001",
+      "verified": true,
+      "cause": "provider_network_failure",
+      "closed_at": "2026-12-15T12:00:00Z",
+      "billing_period": "2026-12",
+      "total_minutes": 43200,
+      "downtime_minutes": 216
+    }
+  ],
+  "invoices": [
+    {
+      "account_id": "acct_DEMO00001",
+      "billing_period": "2026-12",
+      "amount_usd": "2000.00"
+    },
+    {
+      "account_id": "acct_DEMO00002",
+      "billing_period": "2026-12",
+      "amount_usd": "5000.00"
+    },
+    {
+      "account_id": "acct_DEMO00003",
+      "billing_period": "2026-12",
+      "amount_usd": "4000.00"
+    },
+    {
+      "account_id": "acct_OTHER0001",
+      "billing_period": "2026-12",
+      "amount_usd": "4000.00"
+    }
+  ]
+}

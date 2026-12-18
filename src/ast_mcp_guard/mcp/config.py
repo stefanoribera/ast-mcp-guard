@@ -41,6 +41,8 @@ class MCPGuardErrorCode(StrEnum):
     APPROVAL_HANDLE_INVALID = "APPROVAL_HANDLE_INVALID"
     APPROVAL_HANDLE_EXPIRED = "APPROVAL_HANDLE_EXPIRED"
     APPROVAL_RESPONSE_INVALID = "APPROVAL_RESPONSE_INVALID"
+    ARGUMENTS_INVALID = "ARGUMENTS_INVALID"
+    FACTS_NOT_FOUND = "FACTS_NOT_FOUND"
 
 
 class MCPGuardError(Exception):
@@ -76,6 +78,7 @@ class MCPServerConfig(BaseModel):
     ENV_HMAC_SIGNING_VAR: ClassVar[str] = "AST_MCP_GUARD_HMAC_SECRET"
     ENV_ALLOWED_ORIGINS: ClassVar[str] = "AST_MCP_GUARD_ALLOWED_ORIGINS"
     ENV_POLICY_PATH: ClassVar[str] = "AST_MCP_GUARD_POLICY_PATH"
+    ENV_FACTS_PATH: ClassVar[str] = "AST_MCP_GUARD_FACTS_PATH"
     ENV_POSTGRES_DSN_VAR: ClassVar[str] = "AST_MCP_GUARD_POSTGRES_DSN"
     ENV_APPROVAL_TTL_SECONDS: ClassVar[str] = "AST_MCP_GUARD_APPROVAL_TTL_SECONDS"
     ENV_MAX_STEPS_PER_TRACE: ClassVar[str] = "AST_MCP_GUARD_MAX_STEPS_PER_TRACE"
@@ -105,6 +108,7 @@ class MCPServerConfig(BaseModel):
         "http://[::1]:*",
     )
     DEFAULT_POLICY_PATH: ClassVar[Path] = Path("policies/finops_sla_v1.json")
+    DEFAULT_FACTS_PATH: ClassVar[Path] = Path("fixtures/finops_facts_v1.json")
     DEFAULT_APPROVAL_THRESHOLD_USD: ClassVar[Decimal] = Decimal("500.00")
     DEFAULT_APPROVAL_TTL_SECONDS: ClassVar[int] = 300
     DEFAULT_MAX_STEPS_PER_TRACE: ClassVar[int] = 5
@@ -125,6 +129,7 @@ class MCPServerConfig(BaseModel):
     require_origin: bool = False
     allowed_hosts: tuple[str, ...] = DEFAULT_ALLOWED_HOSTS
     policy_path: Path = DEFAULT_POLICY_PATH
+    facts_path: Path = DEFAULT_FACTS_PATH
     postgres_dsn: SecretStr | None = None
     default_policy_id: str = Field(default="finops_sla_v1", min_length=1)
     approval_threshold_usd: Decimal = DEFAULT_APPROVAL_THRESHOLD_USD
@@ -510,6 +515,17 @@ class MCPServerConfig(BaseModel):
                 )
             policy_path = Path(raw_policy)
 
+        facts_path = cls.DEFAULT_FACTS_PATH
+        if cls.ENV_FACTS_PATH in source:
+            raw_facts = source[cls.ENV_FACTS_PATH].strip()
+            if not raw_facts:
+                raise MCPConfigError(
+                    MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                    f"Environment variable {cls.ENV_FACTS_PATH} must not be empty",
+                    {"env_var": cls.ENV_FACTS_PATH},
+                )
+            facts_path = Path(raw_facts)
+
         postgres_dsn: SecretStr | None = None
         if cls.ENV_POSTGRES_DSN_VAR in source:
             raw_dsn = source[cls.ENV_POSTGRES_DSN_VAR].strip()
@@ -567,6 +583,7 @@ class MCPServerConfig(BaseModel):
                 require_origin=require_origin,
                 allowed_hosts=allowed_hosts,
                 policy_path=policy_path,
+                facts_path=facts_path,
                 postgres_dsn=postgres_dsn,
                 approval_ttl_seconds=approval_ttl_seconds,
                 max_steps_per_trace=max_steps_per_trace,

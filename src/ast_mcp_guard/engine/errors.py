@@ -21,6 +21,8 @@ class EngineErrorCode(StrEnum):
     POLICY_LOAD_ERROR = "POLICY_LOAD_ERROR"
     POLICY_VALIDATION_ERROR = "POLICY_VALIDATION_ERROR"
     POLICY_NOT_FOUND = "POLICY_NOT_FOUND"
+    FACTS_LOAD_ERROR = "FACTS_LOAD_ERROR"
+    FACTS_VALIDATION_ERROR = "FACTS_VALIDATION_ERROR"
 
 
 class GuardEngineError(Exception):
@@ -65,3 +67,7 @@ class NumericVerificationError(GuardEngineError):
 
 class PolicyStoreError(GuardEngineError):
     """Raised when loading, validating, or looking up a policy fails."""
+
+
+class FactsProviderError(GuardEngineError):
+    """Raised when loading or validating system-of-record facts fails."""

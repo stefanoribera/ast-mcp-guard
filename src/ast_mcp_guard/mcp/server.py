@@ -1,10 +1,11 @@
 """Stateless MCP 2026-07-28 Streamable HTTP server wired to the FinOps policy engine."""
 
 import json
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from decimal import Decimal
-from typing import ClassVar
+from typing import ClassVar, NoReturn
 
 import mcp.types as types
 from fastapi import FastAPI
@@ -16,7 +17,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import MCPError
 from mcp.types.jsonrpc import INVALID_PARAMS
-from pydantic import AnyHttpUrl
+from pydantic import AnyHttpUrl, ValidationError
 
 from ast_mcp_guard.engine.errors import (
     EngineErrorCode,
@@ -29,12 +30,24 @@ from ast_mcp_guard.engine.policy_store import (
     PolicyEvaluationDecision,
     PolicyStore,
 )
+from ast_mcp_guard.facts import (
+    EvaluateSlaCreditArgs,
+    FactsProvider,
+    JsonFixtureFactsProvider,
+    PostgresFactsProvider,
+    PriorCreditsReader,
+    ZeroPriorCreditsReader,
+)
 from ast_mcp_guard.mcp.approval_gate import (
     ApprovalGateError,
     ApprovalResponseInvalidError,
     StatelessApprovalGate,
 )
-from ast_mcp_guard.mcp.auth import JWTAccessTokenVerifier, current_principal
+from ast_mcp_guard.mcp.auth import (
+    AuthenticatedPrincipal,
+    JWTAccessTokenVerifier,
+    current_principal,
+)
 from ast_mcp_guard.mcp.config import MCPGuardErrorCode, MCPServerConfig
 from ast_mcp_guard.mcp.protocol_firewall import ProtocolFirewallMiddleware
 from ast_mcp_guard.mcp.step_limiter import (
@@ -56,6 +69,9 @@ class GuardMCPServer:
         config: MCPServerConfig,
         *,
         policy_store: PolicyStore | None = None,
+        facts_provider: FactsProvider | None = None,
+        prior_credits_reader: PriorCreditsReader | None = None,
+        now_fn: Callable[[], datetime] | None = None,
         step_limiter: StepLimiter | None = None,
         approval_gate: StatelessApprovalGate | None = None,
         verifier: GroundedNumericVerifier | None = None,
@@ -72,6 +88,18 @@ class GuardMCPServer:
             )
         else:
             self._policy_store = PolicyStore.from_file(config.policy_path)
+        if facts_provider is not None:
+            self._facts_provider: FactsProvider = facts_provider
+        elif config.postgres_dsn is not None:
+            self._facts_provider = PostgresFactsProvider(config.postgres_dsn.get_secret_value())
+        else:
+            self._facts_provider = JsonFixtureFactsProvider(config.facts_path)
+        self._prior_credits_reader: PriorCreditsReader = (
+            prior_credits_reader if prior_credits_reader is not None else ZeroPriorCreditsReader()
+        )
+        self._now_fn: Callable[[], datetime] = (
+            now_fn if now_fn is not None else lambda: datetime.now(UTC)
+        )
         self._step_limiter = (
             step_limiter
             if step_limiter is not None
@@ -119,6 +147,11 @@ class GuardMCPServer:
         """Return the stateless HMAC approval gate."""
         return self._approval_gate
 
+    @property
+    def facts_provider(self) -> FactsProvider:
+        """Return the authoritative system-of-record facts provider."""
+        return self._facts_provider
+
     async def _handle_list_tools(
         self,
         ctx: ServerRequestContext[object],
@@ -131,37 +164,12 @@ class GuardMCPServer:
                 name=self.TOOL_EVALUATE_SLA_CREDIT,
                 title="Evaluate FinOps SLA Credit",
                 description=(
-                    "Deterministically evaluate an enterprise cloud SLA credit claim using "
-                    "fail-closed AST rules, ROUND_HALF_UP Decimal math, and SEP-2322/2567 "
-                    "human approval for credits above 500.00 USD."
+                    "Deterministically evaluate an enterprise cloud SLA credit claim from "
+                    "server-side system-of-record facts using fail-closed AST rules, "
+                    "ROUND_HALF_UP Decimal math, and SEP-2322/2567 human approval for credits "
+                    "above 500.00 USD."
                 ),
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "trace_id": {"type": "string", "minLength": 1},
-                        "policy_id": {"type": "string"},
-                        "incident_verified": {"type": "boolean"},
-                        "outage_cause": {"type": "string"},
-                        "account_status": {"type": "string"},
-                        "claim_age_days": {"type": "integer", "minimum": 0},
-                        "service_tier": {"type": "string"},
-                        "monthly_invoice_usd": {"type": ["string", "integer"]},
-                        "observed_uptime_pct": {"type": ["string", "integer"]},
-                        "total_minutes": {"type": ["string", "integer"]},
-                        "downtime_minutes": {"type": ["string", "integer"]},
-                        "prior_credits_applied_usd": {"type": ["string", "integer"]},
-                        "claimed_credit_usd": {"type": ["string", "integer"]},
-                    },
-                    "required": [
-                        "trace_id",
-                        "incident_verified",
-                        "outage_cause",
-                        "account_status",
-                        "claim_age_days",
-                        "service_tier",
-                        "monthly_invoice_usd",
-                    ],
-                },
+                input_schema=EvaluateSlaCreditArgs.model_json_schema(),
             ),
             types.Tool(
                 name=self.TOOL_VERIFY_SLA_CALCULATION,
@@ -208,34 +216,48 @@ class GuardMCPServer:
         params: types.CallToolRequestParams,
     ) -> types.CallToolResult | types.InputRequiredResult:
         _ = ctx
-        _ = current_principal()
+        principal = current_principal()
         tool_name = params.name
         if tool_name not in (self.TOOL_EVALUATE_SLA_CREDIT, self.TOOL_VERIFY_SLA_CALCULATION):
             raise MCPError(code=INVALID_PARAMS, message=f"Unknown tool: {tool_name}")
 
-        arguments: dict[str, object] = (
-            dict(params.arguments) if isinstance(params.arguments, Mapping) else {}
+        if params.arguments is not None and not isinstance(params.arguments, Mapping):
+            raise MCPError(
+                code=INVALID_PARAMS,
+                message="Invalid tool arguments",
+                data={"code": str(MCPGuardErrorCode.ARGUMENTS_INVALID)},
+            )
+        raw_arguments: Mapping[str, object] = (
+            params.arguments if isinstance(params.arguments, Mapping) else {}
         )
         meta_dict: dict[str, object] | None = (
             dict(params.meta) if isinstance(params.meta, Mapping) else None
         )
 
         try:
-            trace_id = self._step_limiter.extract_trace_id(arguments, meta_dict)
+            trace_id = self._step_limiter.extract_trace_id(raw_arguments, meta_dict)
             step_status = self._step_limiter.record_step(trace_id)
 
             if tool_name == self.TOOL_EVALUATE_SLA_CREDIT:
+                try:
+                    parsed_args = EvaluateSlaCreditArgs.model_validate(raw_arguments)
+                except ValidationError as exc:
+                    raise MCPError(
+                        code=INVALID_PARAMS,
+                        message="Invalid tool arguments",
+                        data={"code": str(MCPGuardErrorCode.ARGUMENTS_INVALID)},
+                    ) from exc
                 return self._execute_evaluate_sla_credit(
-                    trace_id=trace_id,
+                    principal=principal,
+                    args=parsed_args,
                     step_status=step_status,
-                    arguments=arguments,
                     input_responses=params.input_responses,
                     request_state=params.request_state,
                 )
             return self._execute_verify_sla_calculation(
                 trace_id=trace_id,
                 step_status=step_status,
-                arguments=arguments,
+                arguments=raw_arguments,
             )
         except (StepBudgetExceededError, InvalidTraceIdError, ApprovalGateError) as exc:
             raise MCPError(
@@ -295,40 +317,74 @@ class GuardMCPServer:
                 )
         return computed_uptime
 
+    @staticmethod
+    def _raise_facts_not_found() -> NoReturn:
+        raise MCPError(
+            code=INVALID_PARAMS,
+            message="Claim facts not found",
+            data={"code": str(MCPGuardErrorCode.FACTS_NOT_FOUND)},
+        )
+
     def _execute_evaluate_sla_credit(
         self,
         *,
-        trace_id: str,
+        principal: AuthenticatedPrincipal,
+        args: EvaluateSlaCreditArgs,
         step_status: StepBudgetStatus,
-        arguments: Mapping[str, object],
         input_responses: Mapping[str, object] | None,
         request_state: str | None,
     ) -> types.CallToolResult | types.InputRequiredResult:
-        raw_policy_id = arguments.get("policy_id", self._config.default_policy_id)
-        if not isinstance(raw_policy_id, str) or not raw_policy_id:
-            raise NumericVerificationError(
-                EngineErrorCode.NUMERIC_INVALID_DECIMAL,
-                "policy_id must be a non-empty string",
-            )
+        account = self._facts_provider.account(args.account_id)
+        if account is None or account.tenant_id != principal.tenant_id:
+            self._raise_facts_not_found()
 
-        eval_context: dict[str, object] = dict(arguments)
-        resolved_uptime = self._resolve_observed_uptime(arguments)
-        if resolved_uptime is not None:
-            eval_context["observed_uptime_pct"] = resolved_uptime
+        incident = self._facts_provider.incident(args.incident_id)
+        if (
+            incident is None
+            or incident.account_id != account.account_id
+            or incident.billing_period != args.billing_period
+        ):
+            self._raise_facts_not_found()
 
-        claimed_credit_raw = arguments.get("claimed_credit_usd")
-        decision = self._policy_store.evaluate_claim(
-            policy_id=raw_policy_id,
-            context=eval_context,
-            claimed_credit_usd=claimed_credit_raw,  # type: ignore[arg-type]
+        invoice = self._facts_provider.invoice(account.account_id, args.billing_period)
+        if invoice is None:
+            self._raise_facts_not_found()
+
+        now_utc = self._now_fn().astimezone(UTC)
+        claim_age_days = max(0, (now_utc.date() - incident.closed_at.astimezone(UTC).date()).days)
+        observed_uptime_pct = self._verifier.compute_uptime_pct(
+            incident.total_minutes,
+            incident.downtime_minutes,
         )
+        prior_credits_usd = self._prior_credits_reader.settled_total(
+            account.account_id,
+            args.billing_period,
+        )
+
+        eval_context: dict[str, object] = {
+            "incident_verified": incident.verified,
+            "outage_cause": incident.cause.value,
+            "account_status": account.status.value,
+            "claim_age_days": claim_age_days,
+            "service_tier": account.service_tier,
+            "monthly_invoice_usd": invoice.amount_usd,
+            "observed_uptime_pct": observed_uptime_pct,
+            "prior_credits_applied_usd": prior_credits_usd,
+        }
+
+        decision = self._policy_store.evaluate_claim(
+            policy_id=self._config.default_policy_id,
+            context=eval_context,
+            claimed_credit_usd=args.claimed_credit_usd,
+        )
+        args_payload = args.model_dump(exclude_none=True)
 
         if self._approval_gate.requires_approval(decision):
             if input_responses is None and request_state is None:
                 return self._approval_gate.build_input_required_result(
-                    trace_id=trace_id,
+                    trace_id=args.trace_id,
                     tool_name=self.TOOL_EVALUATE_SLA_CREDIT,
-                    arguments=arguments,
+                    arguments=args_payload,
                     decision=decision,
                 )
 
@@ -336,15 +392,15 @@ class GuardMCPServer:
                 input_responses=input_responses,
                 request_state=request_state,
                 tool_name=self.TOOL_EVALUATE_SLA_CREDIT,
-                arguments=arguments,
-                trace_id=trace_id,
+                arguments=args_payload,
+                trace_id=args.trace_id,
                 expected_net_credit_usd=decision.net_credit_usd,
             )
             payload = self._build_decision_payload(
-                trace_id=trace_id,
+                trace_id=args.trace_id,
                 step_status=step_status,
                 decision=decision,
-                observed_uptime_pct=resolved_uptime,
+                observed_uptime_pct=observed_uptime_pct,
                 executed=verified.approved,
                 outcome_override=(
                     PolicyDecisionOutcome.ALLOW if verified.approved else PolicyDecisionOutcome.DENY
@@ -367,10 +423,10 @@ class GuardMCPServer:
 
         executed = decision.outcome == PolicyDecisionOutcome.ALLOW
         payload = self._build_decision_payload(
-            trace_id=trace_id,
+            trace_id=args.trace_id,
             step_status=step_status,
             decision=decision,
-            observed_uptime_pct=resolved_uptime,
+            observed_uptime_pct=observed_uptime_pct,
             executed=executed,
         )
         return types.CallToolResult(
@@ -386,6 +442,7 @@ class GuardMCPServer:
         step_status: StepBudgetStatus,
         arguments: Mapping[str, object],
     ) -> types.CallToolResult:
+        _ = current_principal()
         observed_uptime = self._resolve_observed_uptime(arguments)
         if observed_uptime is None:
             raise NumericVerificationError(
@@ -529,6 +586,9 @@ def create_app(
     *,
     token_verifier: TokenVerifier | None = None,
     policy_store: PolicyStore | None = None,
+    facts_provider: FactsProvider | None = None,
+    prior_credits_reader: PriorCreditsReader | None = None,
+    now_fn: Callable[[], datetime] | None = None,
     step_limiter: StepLimiter | None = None,
     approval_gate: StatelessApprovalGate | None = None,
     verifier: GroundedNumericVerifier | None = None,
@@ -541,6 +601,9 @@ def create_app(
     guard = GuardMCPServer(
         resolved_config,
         policy_store=policy_store,
+        facts_provider=facts_provider,
+        prior_credits_reader=prior_credits_reader,
+        now_fn=now_fn,
         step_limiter=step_limiter,
         approval_gate=approval_gate,
         verifier=verifier,

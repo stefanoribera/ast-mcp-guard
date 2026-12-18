@@ -13,6 +13,7 @@ from ast_mcp_guard.engine.errors import ASTEvaluationError as ASTEvaluationError
 from ast_mcp_guard.engine.errors import ASTMalformedNodeError as ASTMalformedNodeError
 from ast_mcp_guard.engine.errors import ASTTypeSecurityError as ASTTypeSecurityError
 from ast_mcp_guard.engine.errors import EngineErrorCode as EngineErrorCode
+from ast_mcp_guard.engine.errors import FactsProviderError as FactsProviderError
 from ast_mcp_guard.engine.errors import GuardEngineError as GuardEngineError
 from ast_mcp_guard.engine.errors import (
     NumericVerificationError as NumericVerificationError,

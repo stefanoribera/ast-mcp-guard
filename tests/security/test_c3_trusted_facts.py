@@ -17,8 +17,6 @@ from sec_contract import (
     was_executed,
 )
 
-pytestmark = pytest.mark.xfail(strict=True, reason="C3 open: docs/security/AUDIT-2026-12.md#c3")
-
 
 def test_identifier_only_claim_is_evaluated_from_facts(tmp_path: Path) -> None:
     harness = SecurityHarness(tmp_path)

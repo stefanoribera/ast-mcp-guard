@@ -203,7 +203,8 @@ curl -fsS http://127.0.0.1:8000/healthz
 # -> {"status":"ok","protocol_version":"2026-07-28"}
 curl -fsS http://127.0.0.1:8000/.well-known/oauth-protected-resource/mcp
 
-# Deterministic SLA credit evaluation ($2,000.00 invoice, 60/43200 min downtime -> 99.8611% -> 20% = $400.00)
+# Deterministic SLA credit evaluation using server-side system-of-record facts
+# (acct_DEMO00001 / inc_DEMO00001: $2,000.00 invoice, 60/43200 min downtime -> 99.8611% -> 20% = $400.00)
 curl -fsS -X POST http://localhost:8000/mcp \
   -H "Authorization: Bearer ${DEV_BEARER_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -220,15 +221,9 @@ curl -fsS -X POST http://localhost:8000/mcp \
       "name": "evaluate_sla_credit",
       "arguments": {
         "trace_id": "quickstart-trace-001",
-        "incident_verified": true,
-        "outage_cause": "regional_network_outage",
-        "account_status": "active",
-        "claim_age_days": 3,
-        "service_tier": "enterprise_critical",
-        "monthly_invoice_usd": "2000.00",
-        "total_minutes": 43200,
-        "downtime_minutes": 60,
-        "prior_credits_applied_usd": "0.00"
+        "account_id": "acct_DEMO00001",
+        "incident_id": "inc_DEMO00001",
+        "billing_period": "2026-12"
       },
       "_meta": {
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -238,7 +233,7 @@ curl -fsS -X POST http://localhost:8000/mcp \
   }'
 ```
 
-The server returns HTTP `200` with `resultType: "complete"`, `outcome: "allow"`, `observed_uptime_pct: "99.8611"`, and `net_credit_usd: "400.00"`. Raising `"monthly_invoice_usd"` to `"5000.00"` yields `net_credit_usd: "1000.00"` (`> 500.00 USD`), returning `resultType: "input_required"` with an HMAC-signed `approval_handle` (`amg_v1.<claims>.<sig>`).
+The server returns HTTP `200` with `resultType: "complete"`, `outcome: "allow"`, `observed_uptime_pct: "99.8611"`, and `net_credit_usd: "400.00"`. Evaluating `acct_DEMO00002` / `inc_DEMO00002` (`$5,000.00` invoice) yields `net_credit_usd: "1000.00"` (`> 500.00 USD`), returning `resultType: "input_required"` with an HMAC-signed `approval_handle` (`amg_v1.<claims>.<sig>`).
 
 ### 2. Docker Compose + PostgreSQL 18 Quickstart
 

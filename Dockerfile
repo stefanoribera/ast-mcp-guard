@@ -15,6 +15,7 @@ RUN uv sync --locked --no-install-project --no-dev
 
 COPY src ./src
 COPY policies ./policies
+COPY fixtures ./fixtures
 RUN uv sync --locked --no-dev --no-editable
 
 FROM python:3.14-slim-bookworm AS runtime
@@ -26,11 +27,13 @@ WORKDIR /app
 
 COPY --from=builder --chown=10001:10001 /app/.venv /app/.venv
 COPY --from=builder --chown=10001:10001 /app/policies /app/policies
+COPY --from=builder --chown=10001:10001 /app/fixtures /app/fixtures
 
 ENV PATH="/app/.venv/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    AST_MCP_GUARD_POLICY_PATH="/app/policies/finops_sla_v1.json"
+    AST_MCP_GUARD_POLICY_PATH="/app/policies/finops_sla_v1.json" \
+    AST_MCP_GUARD_FACTS_PATH="/app/fixtures/finops_facts_v1.json"
 
 USER 10001:10001
 
