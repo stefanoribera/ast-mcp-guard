@@ -7,8 +7,10 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB}
     volumes:
+      - ./db/00_roles.sql:/docker-entrypoint-initdb.d/00_roles.sql:ro
       - ./db/01_policy_schema.sql:/docker-entrypoint-initdb.d/01_policy_schema.sql:ro
       - ./db/02_facts_schema.sql:/docker-entrypoint-initdb.d/02_facts_schema.sql:ro
+      - ./db/03_ledger_schema.sql:/docker-entrypoint-initdb.d/03_ledger_schema.sql:ro
       - pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]

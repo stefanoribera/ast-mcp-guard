@@ -247,6 +247,7 @@ def test_sql_schema_and_seed_dml_invariants() -> None:
     assert "DEFAULT uuidv7()" in sql_text
     assert "BEFORE UPDATE OR DELETE ON execution_audit_log" in sql_text
     assert "BEFORE TRUNCATE ON execution_audit_log" in sql_text
+    assert "decision_code TEXT NOT NULL" in sql_text
 
     policy_json = json.loads(Path("policies/finops_sla_v1.json").read_text(encoding="utf-8"))
     for guard in policy_json["guard_rules"]:
@@ -396,8 +397,10 @@ def test_container_and_env_example_purity() -> None:
 
     compose = Path("compose.yml").read_text(encoding="utf-8")
     assert "postgres:18-alpine" in compose
+    assert "00_roles.sql" in compose
     assert "01_policy_schema.sql" in compose
     assert "02_facts_schema.sql" in compose
+    assert "03_ledger_schema.sql" in compose
     assert "cap_drop:" in compose
     assert "- ALL" in compose
     assert 'user: "10001:10001"' in compose
@@ -410,7 +413,8 @@ def test_container_and_env_example_purity() -> None:
 
     env_example = Path(".env.example").read_text(encoding="utf-8")
     assert "AST_MCP_GUARD_HMAC_SECRET=" in env_example
-    assert "AST_MCP_GUARD_POSTGRES_DSN=" in env_example
+    assert "POSTGRES_USER=ast_guard_migrator" in env_example
+    assert "AST_MCP_GUARD_POSTGRES_DSN=postgresql://ast_guard_app:" in env_example
     assert "AST_MCP_GUARD_OAUTH_ISSUER=" in env_example
     assert "AST_MCP_GUARD_RESOURCE_URL=" in env_example
     assert "AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM=" in env_example

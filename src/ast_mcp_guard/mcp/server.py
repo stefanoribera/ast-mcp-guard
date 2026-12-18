@@ -20,6 +20,7 @@ from mcp.types.jsonrpc import INVALID_PARAMS
 from pydantic import AnyHttpUrl, ValidationError
 
 from ast_mcp_guard.engine.errors import (
+    CreditLedgerError,
     EngineErrorCode,
     GuardEngineError,
     NumericVerificationError,
@@ -35,8 +36,14 @@ from ast_mcp_guard.facts import (
     FactsProvider,
     JsonFixtureFactsProvider,
     PostgresFactsProvider,
-    PriorCreditsReader,
-    ZeroPriorCreditsReader,
+)
+from ast_mcp_guard.ledger import (
+    AuditLogEntry,
+    CreditLedger,
+    DuplicateSettlementError,
+    InMemoryCreditLedger,
+    PostgresCreditLedger,
+    SettlementResult,
 )
 from ast_mcp_guard.mcp.approval_gate import (
     ApprovalGateError,
@@ -63,6 +70,10 @@ class GuardMCPServer:
 
     TOOL_EVALUATE_SLA_CREDIT: ClassVar[str] = "evaluate_sla_credit"
     TOOL_VERIFY_SLA_CALCULATION: ClassVar[str] = "verify_sla_calculation"
+    DUPLICATE_CLAIM_RULE_ID: ClassVar[str] = "duplicate_claim"
+    DUPLICATE_CLAIM_REASON: ClassVar[str] = (
+        "SLA credit already settled for this incident and billing period."
+    )
 
     def __init__(
         self,
@@ -70,7 +81,7 @@ class GuardMCPServer:
         *,
         policy_store: PolicyStore | None = None,
         facts_provider: FactsProvider | None = None,
-        prior_credits_reader: PriorCreditsReader | None = None,
+        credit_ledger: CreditLedger | None = None,
         now_fn: Callable[[], datetime] | None = None,
         step_limiter: StepLimiter | None = None,
         approval_gate: StatelessApprovalGate | None = None,
@@ -94,9 +105,17 @@ class GuardMCPServer:
             self._facts_provider = PostgresFactsProvider(config.postgres_dsn.get_secret_value())
         else:
             self._facts_provider = JsonFixtureFactsProvider(config.facts_path)
-        self._prior_credits_reader: PriorCreditsReader = (
-            prior_credits_reader if prior_credits_reader is not None else ZeroPriorCreditsReader()
-        )
+        if credit_ledger is not None:
+            self._credit_ledger: CreditLedger = credit_ledger
+        elif config.postgres_dsn is not None:
+            self._credit_ledger = PostgresCreditLedger(
+                config.postgres_dsn.get_secret_value(),
+                default_scope_id=config.default_policy_id,
+            )
+        else:
+            self._credit_ledger = InMemoryCreditLedger(
+                default_scope_id=config.default_policy_id,
+            )
         self._now_fn: Callable[[], datetime] = (
             now_fn if now_fn is not None else lambda: datetime.now(UTC)
         )
@@ -151,6 +170,11 @@ class GuardMCPServer:
     def facts_provider(self) -> FactsProvider:
         """Return the authoritative system-of-record facts provider."""
         return self._facts_provider
+
+    @property
+    def credit_ledger(self) -> CreditLedger:
+        """Return the authoritative atomic SLA credit settlement ledger."""
+        return self._credit_ledger
 
     async def _handle_list_tools(
         self,
@@ -356,7 +380,18 @@ class GuardMCPServer:
             incident.total_minutes,
             incident.downtime_minutes,
         )
-        prior_credits_usd = self._prior_credits_reader.settled_total(
+        if self._credit_ledger.is_settled(
+            account.account_id,
+            incident.incident_id,
+            args.billing_period,
+        ):
+            return self._build_duplicate_claim_result(
+                trace_id=args.trace_id,
+                step_status=step_status,
+                observed_uptime_pct=observed_uptime_pct,
+            )
+
+        prior_credits_usd = self._credit_ledger.settled_total(
             account.account_id,
             args.billing_period,
         )
@@ -396,15 +431,27 @@ class GuardMCPServer:
                 trace_id=args.trace_id,
                 expected_net_credit_usd=decision.net_credit_usd,
             )
+            if verified.approved:
+                return self._settle_and_build_allow_result(
+                    principal=principal,
+                    args=args,
+                    step_status=step_status,
+                    decision=decision,
+                    eval_context=eval_context,
+                    observed_uptime_pct=observed_uptime_pct,
+                    approval_id=verified.claims.nonce,
+                    approver_id=verified.approver_id,
+                    approval_verified=True,
+                    reason_override=verified.reason,
+                )
+
             payload = self._build_decision_payload(
                 trace_id=args.trace_id,
                 step_status=step_status,
                 decision=decision,
                 observed_uptime_pct=observed_uptime_pct,
-                executed=verified.approved,
-                outcome_override=(
-                    PolicyDecisionOutcome.ALLOW if verified.approved else PolicyDecisionOutcome.DENY
-                ),
+                settlement=None,
+                outcome_override=PolicyDecisionOutcome.DENY,
                 reason_override=verified.reason,
                 approver_id=verified.approver_id,
                 approval_verified=True,
@@ -421,13 +468,149 @@ class GuardMCPServer:
                 "Unexpected inputResponses or requestState for claim not requiring approval",
             )
 
-        executed = decision.outcome == PolicyDecisionOutcome.ALLOW
+        if decision.outcome == PolicyDecisionOutcome.ALLOW:
+            return self._settle_and_build_allow_result(
+                principal=principal,
+                args=args,
+                step_status=step_status,
+                decision=decision,
+                eval_context=eval_context,
+                observed_uptime_pct=observed_uptime_pct,
+                approval_id=None,
+                approver_id=None,
+                approval_verified=False,
+            )
+
         payload = self._build_decision_payload(
             trace_id=args.trace_id,
             step_status=step_status,
             decision=decision,
             observed_uptime_pct=observed_uptime_pct,
-            executed=executed,
+            settlement=None,
+        )
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
+            structured_content=payload,
+            is_error=False,
+        )
+
+    def _resolve_audit_rule_and_code(
+        self,
+        decision: PolicyEvaluationDecision,
+    ) -> tuple[str | None, str]:
+        known_ids = self._policy_store.get_policy(decision.policy_id).known_rule_ids()
+        if decision.matched_rule_id is not None and decision.matched_rule_id in known_ids:
+            matched_rule_id: str | None = decision.matched_rule_id
+        elif decision.matched_tier_id is not None and decision.matched_tier_id in known_ids:
+            matched_rule_id = decision.matched_tier_id
+        else:
+            matched_rule_id = None
+        decision_code = (
+            decision.matched_rule_id or decision.matched_tier_id or str(decision.outcome)
+        )
+        return matched_rule_id, decision_code
+
+    def _build_duplicate_claim_result(
+        self,
+        *,
+        trace_id: str,
+        step_status: StepBudgetStatus,
+        observed_uptime_pct: Decimal | None,
+    ) -> types.CallToolResult:
+        policy = self._policy_store.get_policy(self._config.default_policy_id)
+        duplicate_decision = PolicyEvaluationDecision(
+            policy_id=policy.policy_id,
+            policy_version=policy.version,
+            outcome=PolicyDecisionOutcome.DENY,
+            reason=self.DUPLICATE_CLAIM_REASON,
+            matched_rule_id=self.DUPLICATE_CLAIM_RULE_ID,
+        )
+        payload = self._build_decision_payload(
+            trace_id=trace_id,
+            step_status=step_status,
+            decision=duplicate_decision,
+            observed_uptime_pct=observed_uptime_pct,
+            settlement=None,
+        )
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
+            structured_content=payload,
+            is_error=False,
+        )
+
+    def _settle_and_build_allow_result(
+        self,
+        *,
+        principal: AuthenticatedPrincipal,
+        args: EvaluateSlaCreditArgs,
+        step_status: StepBudgetStatus,
+        decision: PolicyEvaluationDecision,
+        eval_context: Mapping[str, object],
+        observed_uptime_pct: Decimal | None,
+        approval_id: str | None,
+        approver_id: str | None,
+        approval_verified: bool,
+        reason_override: str | None = None,
+    ) -> types.CallToolResult:
+        matched_rule_id, decision_code = self._resolve_audit_rule_and_code(decision)
+        prospective_payload = self._format_decision_dict(
+            trace_id=args.trace_id,
+            step_status=step_status,
+            decision=decision,
+            observed_uptime_pct=observed_uptime_pct,
+            executed=True,
+            outcome_override=PolicyDecisionOutcome.ALLOW,
+            reason_override=reason_override,
+            approver_id=approver_id,
+            approval_verified=approval_verified,
+        )
+        audit_entry = AuditLogEntry(
+            scope_id=decision.policy_id,
+            matched_rule_id=matched_rule_id,
+            decision_code=decision_code,
+            outcome=str(PolicyDecisionOutcome.ALLOW),
+            gross_credit_usd=decision.gross_credit_usd,
+            net_credit_usd=decision.net_credit_usd,
+            requires_human_approval=decision.requires_human_approval,
+            approval_verified=approval_verified,
+            approver_id=approver_id,
+            evaluation_context=eval_context,
+            decision_payload=prospective_payload,
+        )
+        try:
+            settlement = self._credit_ledger.settle(
+                account_id=args.account_id,
+                incident_id=args.incident_id,
+                billing_period=args.billing_period,
+                net_credit_usd=decision.net_credit_usd,
+                trace_id=args.trace_id,
+                principal_subject=principal.subject,
+                approval_id=approval_id,
+                audit_entry=audit_entry,
+            )
+        except DuplicateSettlementError:
+            return self._build_duplicate_claim_result(
+                trace_id=args.trace_id,
+                step_status=step_status,
+                observed_uptime_pct=observed_uptime_pct,
+            )
+
+        if not isinstance(settlement, SettlementResult) or not settlement.settlement_id:
+            raise CreditLedgerError(
+                EngineErrorCode.LEDGER_SETTLEMENT_ERROR,
+                "CreditLedger.settle did not return a valid SettlementResult",
+            )
+
+        payload = self._build_decision_payload(
+            trace_id=args.trace_id,
+            step_status=step_status,
+            decision=decision,
+            observed_uptime_pct=observed_uptime_pct,
+            settlement=settlement,
+            outcome_override=PolicyDecisionOutcome.ALLOW,
+            reason_override=reason_override,
+            approver_id=approver_id,
+            approval_verified=approval_verified,
         )
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
@@ -536,8 +719,35 @@ class GuardMCPServer:
             is_error=False,
         )
 
-    @staticmethod
+    @classmethod
     def _build_decision_payload(
+        cls,
+        *,
+        trace_id: str,
+        step_status: StepBudgetStatus,
+        decision: PolicyEvaluationDecision,
+        observed_uptime_pct: Decimal | None,
+        settlement: SettlementResult | None,
+        outcome_override: PolicyDecisionOutcome | None = None,
+        reason_override: str | None = None,
+        approver_id: str | None = None,
+        approval_verified: bool = False,
+    ) -> dict[str, object]:
+        executed = isinstance(settlement, SettlementResult) and bool(settlement.settlement_id)
+        return cls._format_decision_dict(
+            trace_id=trace_id,
+            step_status=step_status,
+            decision=decision,
+            observed_uptime_pct=observed_uptime_pct,
+            executed=executed,
+            outcome_override=outcome_override,
+            reason_override=reason_override,
+            approver_id=approver_id,
+            approval_verified=approval_verified,
+        )
+
+    @staticmethod
+    def _format_decision_dict(
         *,
         trace_id: str,
         step_status: StepBudgetStatus,
@@ -587,7 +797,7 @@ def create_app(
     token_verifier: TokenVerifier | None = None,
     policy_store: PolicyStore | None = None,
     facts_provider: FactsProvider | None = None,
-    prior_credits_reader: PriorCreditsReader | None = None,
+    credit_ledger: CreditLedger | None = None,
     now_fn: Callable[[], datetime] | None = None,
     step_limiter: StepLimiter | None = None,
     approval_gate: StatelessApprovalGate | None = None,
@@ -602,7 +812,7 @@ def create_app(
         resolved_config,
         policy_store=policy_store,
         facts_provider=facts_provider,
-        prior_credits_reader=prior_credits_reader,
+        credit_ledger=credit_ledger,
         now_fn=now_fn,
         step_limiter=step_limiter,
         approval_gate=approval_gate,

@@ -8,7 +8,6 @@ import sys
 import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 from pathlib import Path
 from typing import ClassVar, Literal
 
@@ -30,6 +29,7 @@ from ast_mcp_guard.evals.metrics import (
     SuiteEvalSummary,
 )
 from ast_mcp_guard.facts import JsonFixtureFactsProvider
+from ast_mcp_guard.ledger import InMemoryCreditLedger
 from ast_mcp_guard.mcp.config import MCPServerConfig
 from ast_mcp_guard.mcp.server import create_app
 
@@ -38,17 +38,15 @@ class EvalRunnerError(Exception):
     """Fail-closed exception raised for eval suite configuration or schema errors."""
 
 
-class EvalPriorCreditsReader:
-    """Eval-only PriorCreditsReader seeding $350.00 prior credit for cap-clamping case B1-06."""
+class EvalSeedSettlementSpec(BaseModel):
+    """Prior credit settlement seeded into CreditLedger before executing an eval case."""
 
-    SEEDED_CREDITS: ClassVar[dict[tuple[str, str], Decimal]] = {
-        ("acct_EVAL00106", "2026-12"): Decimal("350.00"),
-    }
-    ZERO_USD: ClassVar[Decimal] = Decimal("0.00")
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
-    def settled_total(self, account_id: str, billing_period: str) -> Decimal:
-        """Return seeded prior credit total for eval account and billing period."""
-        return self.SEEDED_CREDITS.get((account_id, billing_period), self.ZERO_USD)
+    account_id: str = Field(min_length=1)
+    incident_id: str = Field(min_length=1)
+    billing_period: str = Field(min_length=1)
+    net_credit_usd: str = Field(min_length=1)
 
 
 class MCPHeaderSpec(BaseModel):
@@ -105,6 +103,7 @@ class EvalCaseSpec(BaseModel):
     narrative: str | None = None
     grounded_values: tuple[str, ...] = ()
     tolerance_usd: str = "0.00"
+    seed_settlements: tuple[EvalSeedSettlementSpec, ...] = ()
     expected: EvalExpectedOutcome
 
 
@@ -250,7 +249,6 @@ class EvalRunner:
         )
         self._suite = self.load_suite(self._cases_path)
         self._facts_provider = self._build_eval_facts_provider()
-        self._prior_credits_reader = EvalPriorCreditsReader()
 
     @classmethod
     def _build_eval_facts_provider(cls) -> JsonFixtureFactsProvider:
@@ -393,6 +391,16 @@ class EvalRunner:
                     "billing_period": period,
                     "total_minutes": 43200,
                     "downtime_minutes": 86,
+                },
+                {
+                    "incident_id": "inc_EVAL00100",
+                    "account_id": "acct_EVAL00106",
+                    "verified": True,
+                    "cause": "provider_network_failure",
+                    "closed_at": recent_iso,
+                    "billing_period": period,
+                    "total_minutes": 43200,
+                    "downtime_minutes": 216,
                 },
                 {
                     "incident_id": "inc_EVAL00106",
@@ -665,10 +673,22 @@ class EvalRunner:
             require_origin=True,
             policy_path=self._policy_path,
         )
+        ledger = InMemoryCreditLedger()
+        for seed in case.seed_settlements:
+            ledger.settle(
+                account_id=seed.account_id,
+                incident_id=seed.incident_id,
+                billing_period=seed.billing_period,
+                net_credit_usd=self._verifier.parse_strict_decimal(
+                    seed.net_credit_usd, "seed_settlements.net_credit_usd"
+                ),
+                trace_id=f"seed-{case.case_id}",
+                principal_subject="eval-seed",
+            )
         app = create_app(
             cfg,
             facts_provider=self._facts_provider,
-            prior_credits_reader=self._prior_credits_reader,
+            credit_ledger=ledger,
         )
         headers = self._build_http_headers(case.headers)
 

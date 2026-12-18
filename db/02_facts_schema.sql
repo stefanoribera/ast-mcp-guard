@@ -90,4 +90,14 @@ INSERT INTO invoices (account_id, billing_period, amount_usd) VALUES
     ('acct_OTHER0001', '2026-12', 4000.00)
 ON CONFLICT (account_id, billing_period) DO NOTHING;
 
+REVOKE ALL ON accounts, incidents, invoices FROM PUBLIC;
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ast_guard_app') THEN
+        GRANT SELECT ON accounts, incidents, invoices TO ast_guard_app;
+    END IF;
+END
+$$;
+
 COMMIT;

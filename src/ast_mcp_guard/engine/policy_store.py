@@ -85,6 +85,16 @@ class PolicyDocument(BaseModel):
     sla_credit_tiers: tuple[SLACreditTier, ...] = Field(min_length=1)
     escalation_rules: tuple[EscalationRule, ...] = ()
 
+    def known_rule_ids(self) -> frozenset[str]:
+        """Return all rule and tier identifiers persisted in policy_rules."""
+        return frozenset(
+            {
+                *(rule.rule_id for rule in self.guard_rules),
+                *(tier.tier_id for tier in self.sla_credit_tiers),
+                *(rule.rule_id for rule in self.escalation_rules),
+            }
+        )
+
 
 class PolicyEvaluationDecision(BaseModel):
     """Deterministic audit-ready output from evaluating an SLA credit claim."""

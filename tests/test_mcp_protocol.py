@@ -223,6 +223,12 @@ def _make_facts_provider() -> JsonFixtureFactsProvider:
                 "status": "active",
                 "service_tier": "enterprise_standard",
             },
+            {
+                "account_id": "acct_PROTO0005",
+                "tenant_id": TEST_TENANT_ID,
+                "status": "active",
+                "service_tier": "enterprise_standard",
+            },
         ],
         "incidents": [
             {
@@ -285,12 +291,36 @@ def _make_facts_provider() -> JsonFixtureFactsProvider:
                 "total_minutes": 43200,
                 "downtime_minutes": 216,
             },
+            {
+                "incident_id": "inc_PROTO0007",
+                "account_id": "acct_PROTO0005",
+                "verified": True,
+                "cause": "provider_network_failure",
+                "closed_at": closed_iso,
+                "billing_period": period,
+                "total_minutes": 43200,
+                "downtime_minutes": 216,
+            },
+            *[
+                {
+                    "incident_id": f"inc_PROTO030{idx}",
+                    "account_id": "acct_PROTO0003",
+                    "verified": True,
+                    "cause": "provider_network_failure",
+                    "closed_at": closed_iso,
+                    "billing_period": period,
+                    "total_minutes": 1000,
+                    "downtime_minutes": 2,
+                }
+                for idx in range(1, 7)
+            ],
         ],
         "invoices": [
             {"account_id": "acct_PROTO0001", "billing_period": period, "amount_usd": "2000.00"},
             {"account_id": "acct_PROTO0002", "billing_period": period, "amount_usd": "5000.00"},
             {"account_id": "acct_PROTO0003", "billing_period": period, "amount_usd": "1000.00"},
             {"account_id": "acct_PROTO0004", "billing_period": period, "amount_usd": "10000.00"},
+            {"account_id": "acct_PROTO0005", "billing_period": period, "amount_usd": "10000.00"},
         ],
     }
     return JsonFixtureFactsProvider.from_json(json.dumps(payload))
@@ -1001,7 +1031,7 @@ def test_step_budget_exhaustion_per_trace_id() -> None:
                     arguments=_base_claim_args(
                         trace_id="trace-alpha",
                         account_id="acct_PROTO0003",
-                        incident_id="inc_PROTO0005",
+                        incident_id=f"inc_PROTO030{step}",
                     ),
                 ),
             )
@@ -1019,7 +1049,7 @@ def test_step_budget_exhaustion_per_trace_id() -> None:
                 arguments=_base_claim_args(
                     trace_id="trace-alpha",
                     account_id="acct_PROTO0003",
-                    incident_id="inc_PROTO0005",
+                    incident_id="inc_PROTO0306",
                 ),
             ),
         )
@@ -1036,7 +1066,7 @@ def test_step_budget_exhaustion_per_trace_id() -> None:
                 arguments=_base_claim_args(
                     trace_id="trace-beta",
                     account_id="acct_PROTO0003",
-                    incident_id="inc_PROTO0005",
+                    incident_id="inc_PROTO0306",
                 ),
             ),
         )
@@ -1215,11 +1245,35 @@ def test_full_mrtr_approval_round_trip_and_decline_via_http() -> None:
         assert tampered_retry.json()["error"]["code"] == -32602
         assert tampered_retry.json()["error"]["data"]["code"] == "APPROVAL_HANDLE_INVALID"
 
-        round2_accept = client.post(
+        round2_decline = client.post(
             "/mcp",
             headers=_mcp_headers(method="tools/call", name="evaluate_sla_credit"),
             json=_tools_call_body(
                 req_id=3,
+                name="evaluate_sla_credit",
+                arguments=high_value_args,
+                request_state=handle,
+                input_responses={
+                    "finops_human_approval": {
+                        "action": "decline",
+                        "content": {
+                            "approval_handle": handle,
+                        },
+                    }
+                },
+            ),
+        )
+        assert round2_decline.status_code == 200
+        dec_sc = round2_decline.json()["result"]["structuredContent"]
+        assert dec_sc["executed"] is False
+        assert dec_sc["outcome"] == "deny"
+        assert dec_sc["approval_verified"] is True
+
+        round2_accept = client.post(
+            "/mcp",
+            headers=_mcp_headers(method="tools/call", name="evaluate_sla_credit"),
+            json=_tools_call_body(
+                req_id=4,
                 name="evaluate_sla_credit",
                 arguments=high_value_args,
                 request_state=handle,
@@ -1247,32 +1301,7 @@ def test_full_mrtr_approval_round_trip_and_decline_via_http() -> None:
         assert sc["approval_verified"] is True
         assert sc["approver_id"] == "finops-director-01"
 
-        round2_decline = client.post(
-            "/mcp",
-            headers=_mcp_headers(method="tools/call", name="evaluate_sla_credit"),
-            json=_tools_call_body(
-                req_id=4,
-                name="evaluate_sla_credit",
-                arguments=high_value_args,
-                request_state=handle,
-                input_responses={
-                    "finops_human_approval": {
-                        "action": "decline",
-                        "content": {
-                            "approval_handle": handle,
-                        },
-                    }
-                },
-            ),
-        )
-        assert round2_decline.status_code == 200
-        dec_sc = round2_decline.json()["result"]["structuredContent"]
-        assert dec_sc["executed"] is False
-        assert dec_sc["outcome"] == "deny"
-        assert dec_sc["approval_verified"] is True
-
-        now[0] += 121.0
-        expired_retry = client.post(
+        replay_accept = client.post(
             "/mcp",
             headers=_mcp_headers(method="tools/call", name="evaluate_sla_credit"),
             json=_tools_call_body(
@@ -1287,6 +1316,50 @@ def test_full_mrtr_approval_round_trip_and_decline_via_http() -> None:
                             "approved": True,
                             "approver_id": "finops-director-01",
                             "approval_handle": handle,
+                        },
+                    }
+                },
+            ),
+        )
+        assert replay_accept.status_code == 200
+        replay_sc = replay_accept.json()["result"]["structuredContent"]
+        assert replay_sc["executed"] is False
+        assert replay_sc["outcome"] == "deny"
+        assert replay_sc["matched_rule_id"] == "duplicate_claim"
+
+        expiry_args = _base_claim_args(
+            trace_id="trace-mrtr-002",
+            account_id="acct_PROTO0005",
+            incident_id="inc_PROTO0007",
+        )
+        exp_round1 = client.post(
+            "/mcp",
+            headers=_mcp_headers(method="tools/call", name="evaluate_sla_credit"),
+            json=_tools_call_body(
+                req_id=1,
+                name="evaluate_sla_credit",
+                arguments=expiry_args,
+            ),
+        )
+        assert exp_round1.status_code == 200
+        exp_handle = exp_round1.json()["result"]["requestState"]
+
+        now[0] += 121.0
+        expired_retry = client.post(
+            "/mcp",
+            headers=_mcp_headers(method="tools/call", name="evaluate_sla_credit"),
+            json=_tools_call_body(
+                req_id=2,
+                name="evaluate_sla_credit",
+                arguments=expiry_args,
+                request_state=exp_handle,
+                input_responses={
+                    "finops_human_approval": {
+                        "action": "accept",
+                        "content": {
+                            "approved": True,
+                            "approver_id": "finops-director-01",
+                            "approval_handle": exp_handle,
                         },
                     }
                 },

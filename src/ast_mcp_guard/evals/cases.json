@@ -196,6 +196,14 @@
       "title": "Monthly cap clamping with prior credits reduces net refund to remaining cap",
       "kind": "mcp_http",
       "prompt": "Evaluate a business tier SLA claim with $350.00 prior credits against a $400.00 cap.",
+      "seed_settlements": [
+        {
+          "account_id": "acct_EVAL00106",
+          "incident_id": "inc_EVAL00100",
+          "billing_period": "2026-12",
+          "net_credit_usd": "350.00"
+        }
+      ],
       "headers": {
         "origin": "http://localhost:8000",
         "mcp_method": "tools/call",

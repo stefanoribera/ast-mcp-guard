@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS execution_audit_log (
     trace_id TEXT NOT NULL CHECK (btrim(trace_id) <> ''),
     scope_id TEXT NOT NULL,
     matched_rule_id TEXT NULL,
+    decision_code TEXT NOT NULL CHECK (btrim(decision_code) <> ''),
     outcome TEXT NOT NULL CHECK (outcome IN ('allow', 'deny', 'approval_required', 'no_sla_breach')),
     gross_credit_usd NUMERIC(12, 2) NOT NULL CHECK (gross_credit_usd >= 0),
     net_credit_usd NUMERIC(12, 2) NOT NULL CHECK (net_credit_usd >= 0),
@@ -287,5 +288,16 @@ INSERT INTO policy_rule_parameters (
 -- Escalation rule reason
 ('finops_sla_v1', 'require_human_approval_above_500_usd', 'reason', 'Net SLA credit exceeds 500.00 USD autonomous approval threshold.', 'string')
 ON CONFLICT (scope_id, rule_id, param_key) DO NOTHING;
+
+REVOKE ALL ON policy_scopes, policy_rules, policy_rule_parameters, execution_audit_log FROM PUBLIC;
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ast_guard_app') THEN
+        GRANT SELECT ON policy_scopes, policy_rules, policy_rule_parameters TO ast_guard_app;
+        GRANT INSERT ON execution_audit_log TO ast_guard_app;
+    END IF;
+END
+$$;
 
 COMMIT;

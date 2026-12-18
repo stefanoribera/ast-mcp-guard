@@ -10,8 +10,6 @@ from pathlib import Path
 import pytest
 from sec_contract import SecurityHarness, call_tool, structured, was_executed
 
-pytestmark = pytest.mark.xfail(strict=True, reason="C2 open: docs/security/AUDIT-2026-12.md#c2")
-
 
 def test_same_incident_cannot_be_settled_twice(tmp_path: Path) -> None:
     harness = SecurityHarness(tmp_path)

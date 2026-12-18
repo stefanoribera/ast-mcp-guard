@@ -23,6 +23,9 @@ class EngineErrorCode(StrEnum):
     POLICY_NOT_FOUND = "POLICY_NOT_FOUND"
     FACTS_LOAD_ERROR = "FACTS_LOAD_ERROR"
     FACTS_VALIDATION_ERROR = "FACTS_VALIDATION_ERROR"
+    LEDGER_LOAD_ERROR = "LEDGER_LOAD_ERROR"
+    LEDGER_SETTLEMENT_ERROR = "LEDGER_SETTLEMENT_ERROR"
+    LEDGER_VALIDATION_ERROR = "LEDGER_VALIDATION_ERROR"
 
 
 class GuardEngineError(Exception):
@@ -71,3 +74,7 @@ class PolicyStoreError(GuardEngineError):
 
 class FactsProviderError(GuardEngineError):
     """Raised when loading or validating system-of-record facts fails."""
+
+
+class CreditLedgerError(GuardEngineError):
+    """Raised when reading, validating, or settling SLA credits in CreditLedger fails."""
