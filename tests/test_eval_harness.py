@@ -11,6 +11,8 @@ from unittest.mock import patch
 import httpx2
 import psycopg
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from ast_mcp_guard.engine import (
     EngineErrorCode,
@@ -349,9 +351,21 @@ def test_postgres_single_cte_policy_loader_and_zero_db_fallback() -> None:
         assert env_pg_store.get_policy("finops_sla_v1").policy_id == "finops_sla_v1"
 
     # MCPServerConfig optional postgres_dsn wiring into create_app
+    oauth_public_pem = (
+        Ed25519PrivateKey.generate()
+        .public_key()
+        .public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+        .decode("ascii")
+    )
+    oauth_env = {
+        "AST_MCP_GUARD_OAUTH_ISSUER": "https://idp.example.test",
+        "AST_MCP_GUARD_RESOURCE_URL": "http://localhost:8000/mcp",
+        "AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM": oauth_public_pem,
+    }
     with pytest.raises(MCPConfigError):
         MCPServerConfig.from_env(
             {
+                **oauth_env,
                 "AST_MCP_GUARD_HMAC_SECRET": secrets.token_hex(32),
                 "AST_MCP_GUARD_POSTGRES_DSN": "sqlite:///local.db",
             }
@@ -359,6 +373,7 @@ def test_postgres_single_cte_policy_loader_and_zero_db_fallback() -> None:
     with patch("ast_mcp_guard.engine.policy_store.psycopg.connect", return_value=fake_conn):
         mcp_cfg = MCPServerConfig.from_env(
             {
+                **oauth_env,
                 "AST_MCP_GUARD_HMAC_SECRET": secrets.token_hex(32),
                 "AST_MCP_GUARD_POSTGRES_DSN": "postgresql://user:pass@localhost:5432/guard",
             }
@@ -385,9 +400,15 @@ def test_container_and_env_example_purity() -> None:
     assert 'user: "10001:10001"' in compose
     assert "pg_isready" in compose
     assert "condition: service_healthy" in compose
+    assert "AST_MCP_GUARD_OAUTH_ISSUER" in compose
+    assert "AST_MCP_GUARD_RESOURCE_URL" in compose
+    assert "AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM" in compose
 
     env_example = Path(".env.example").read_text(encoding="utf-8")
     assert "AST_MCP_GUARD_HMAC_SECRET=" in env_example
     assert "AST_MCP_GUARD_POSTGRES_DSN=" in env_example
+    assert "AST_MCP_GUARD_OAUTH_ISSUER=" in env_example
+    assert "AST_MCP_GUARD_RESOURCE_URL=" in env_example
+    assert "AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM=" in env_example
     assert "replace-with-" in env_example
     assert re.search(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+", env_example) is None

@@ -8,6 +8,7 @@ dependencies = [
     "fastapi~=0.168.1",
     "pydantic~=2.14.4",
     "psycopg[binary]~=3.3.10",
+    "pyjwt[crypto]~=2.15.1",
 ]
 
 [dependency-groups]
@@ -32,6 +33,7 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "S", "C4", "PIE", "PT", "RET", "
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*.py" = ["S101"]
+"tests/security/*.py" = ["F401"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

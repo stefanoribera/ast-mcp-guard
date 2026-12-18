@@ -372,22 +372,38 @@ def test_logical_combinators_short_circuit_and_strict_bool() -> None:
         },
         "right": _dec("0"),
     }
-    assert interp.evaluate_bool(
-        {"type": ASTNodeType.BOOL_OP, "op": BoolOperator.AND, "args": [_lit(False), div_zero]},
-        {},
-    ) is False
-    assert interp.evaluate_bool(
-        {"type": ASTNodeType.BOOL_OP, "op": BoolOperator.OR, "args": [_lit(True), div_zero]},
-        {},
-    ) is True
-    assert interp.evaluate_bool(
-        {"type": ASTNodeType.BOOL_OP, "op": BoolOperator.AND, "args": [_lit(True), _lit(True)]},
-        {},
-    ) is True
-    assert interp.evaluate_bool(
-        {"type": ASTNodeType.BOOL_OP, "op": BoolOperator.OR, "args": [_lit(False), _lit(False)]},
-        {},
-    ) is False
+    assert (
+        interp.evaluate_bool(
+            {"type": ASTNodeType.BOOL_OP, "op": BoolOperator.AND, "args": [_lit(False), div_zero]},
+            {},
+        )
+        is False
+    )
+    assert (
+        interp.evaluate_bool(
+            {"type": ASTNodeType.BOOL_OP, "op": BoolOperator.OR, "args": [_lit(True), div_zero]},
+            {},
+        )
+        is True
+    )
+    assert (
+        interp.evaluate_bool(
+            {"type": ASTNodeType.BOOL_OP, "op": BoolOperator.AND, "args": [_lit(True), _lit(True)]},
+            {},
+        )
+        is True
+    )
+    assert (
+        interp.evaluate_bool(
+            {
+                "type": ASTNodeType.BOOL_OP,
+                "op": BoolOperator.OR,
+                "args": [_lit(False), _lit(False)],
+            },
+            {},
+        )
+        is False
+    )
     assert interp.evaluate_bool({"type": ASTNodeType.NOT, "arg": _lit(False)}, {}) is True
 
     with pytest.raises(ASTTypeSecurityError):
@@ -630,4 +646,3 @@ def test_policy_store_load_validation_and_guard_rules() -> None:
         assert decision.outcome == PolicyDecisionOutcome.DENY
         assert decision.matched_rule_id == expected_rule
         assert decision.net_credit_usd == Decimal("0.00")
-

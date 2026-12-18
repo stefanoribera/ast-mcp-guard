@@ -21,6 +21,15 @@ from ast_mcp_guard.mcp.approval_gate import (
 from ast_mcp_guard.mcp.approval_gate import (
     VerifiedApprovalOutcome as VerifiedApprovalOutcome,
 )
+from ast_mcp_guard.mcp.auth import (
+    AuthenticatedPrincipal as AuthenticatedPrincipal,
+)
+from ast_mcp_guard.mcp.auth import (
+    JWTAccessTokenVerifier as JWTAccessTokenVerifier,
+)
+from ast_mcp_guard.mcp.auth import (
+    current_principal as current_principal,
+)
 from ast_mcp_guard.mcp.config import (
     MCPConfigError as MCPConfigError,
 )

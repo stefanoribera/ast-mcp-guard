@@ -217,9 +217,7 @@ class EvalMetricsCalculator:
             )
 
         total_cases = len(case_summaries)
-        passed_all_cases = sum(
-            1 for item in case_summaries if item.num_passed == item.num_samples
-        )
+        passed_all_cases = sum(1 for item in case_summaries if item.num_passed == item.num_samples)
         failed_cases = total_cases - passed_all_cases
         total_runs = sum(item.num_samples for item in case_summaries)
         failed_runs = sum(item.failed_runs for item in case_summaries)

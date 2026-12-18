@@ -8,12 +8,15 @@ from typing import ClassVar
 
 import mcp.types as types
 from fastapi import FastAPI
+from mcp.server.auth.provider import TokenVerifier
+from mcp.server.auth.settings import AuthSettings
 from mcp.server.caching import CacheHint
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import MCPError
 from mcp.types.jsonrpc import INVALID_PARAMS
+from pydantic import AnyHttpUrl
 
 from ast_mcp_guard.engine.errors import (
     EngineErrorCode,
@@ -31,6 +34,7 @@ from ast_mcp_guard.mcp.approval_gate import (
     ApprovalResponseInvalidError,
     StatelessApprovalGate,
 )
+from ast_mcp_guard.mcp.auth import JWTAccessTokenVerifier, current_principal
 from ast_mcp_guard.mcp.config import MCPGuardErrorCode, MCPServerConfig
 from ast_mcp_guard.mcp.protocol_firewall import ProtocolFirewallMiddleware
 from ast_mcp_guard.mcp.step_limiter import (
@@ -121,6 +125,7 @@ class GuardMCPServer:
         params: types.PaginatedRequestParams | None,
     ) -> types.ListToolsResult:
         _ = (ctx, params)
+        _ = current_principal()
         tools = [
             types.Tool(
                 name=self.TOOL_EVALUATE_SLA_CREDIT,
@@ -203,6 +208,7 @@ class GuardMCPServer:
         params: types.CallToolRequestParams,
     ) -> types.CallToolResult | types.InputRequiredResult:
         _ = ctx
+        _ = current_principal()
         tool_name = params.name
         if tool_name not in (self.TOOL_EVALUATE_SLA_CREDIT, self.TOOL_VERIFY_SLA_CALCULATION):
             raise MCPError(code=INVALID_PARAMS, message=f"Unknown tool: {tool_name}")
@@ -521,6 +527,7 @@ class GuardMCPServer:
 def create_app(
     config: MCPServerConfig | None = None,
     *,
+    token_verifier: TokenVerifier | None = None,
     policy_store: PolicyStore | None = None,
     step_limiter: StepLimiter | None = None,
     approval_gate: StatelessApprovalGate | None = None,
@@ -528,6 +535,9 @@ def create_app(
 ) -> FastAPI:
     """Create the stateless MCP 2026-07-28 FastAPI Streamable HTTP application."""
     resolved_config = config if config is not None else MCPServerConfig.from_env()
+    resolved_verifier = (
+        token_verifier if token_verifier is not None else JWTAccessTokenVerifier(resolved_config)
+    )
     guard = GuardMCPServer(
         resolved_config,
         policy_store=policy_store,
@@ -540,8 +550,20 @@ def create_app(
         json_response=True,
         stateless_http=True,
         max_request_body_size=resolved_config.max_request_body_bytes,
-        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        auth=AuthSettings(
+            issuer_url=AnyHttpUrl(resolved_config.oauth_issuer),
+            resource_server_url=AnyHttpUrl(resolved_config.resource_server_url),
+            required_scopes=list(resolved_config.required_scopes),
+            validate_token_resource=True,
+        ),
+        token_verifier=resolved_verifier,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=list(resolved_config.allowed_hosts),
+            allowed_origins=list(resolved_config.allowed_origins),
+        ),
     )
+    mcp_http_app.router.redirect_slashes = False
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -556,6 +578,7 @@ def create_app(
         redoc_url=None,
         openapi_url=None,
     )
+    app.router.redirect_slashes = False
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:

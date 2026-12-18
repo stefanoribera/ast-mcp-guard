@@ -5,11 +5,15 @@ import json
 import os
 import secrets
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import ClassVar, Literal
 
 import httpx2
+import jwt
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from fastapi.testclient import TestClient
 from mcp.shared.inbound import encode_header_value
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
@@ -41,6 +45,7 @@ class MCPHeaderSpec(BaseModel):
     mcp_name: str | None = None
     mcp_name_raw: str | None = None
     protocol_version: str = "2026-07-28"
+    authenticated: bool = True
     extra: dict[str, str] = Field(default_factory=dict)
 
 
@@ -127,9 +132,7 @@ class LiveLLMConfig(BaseModel):
 
         base_url = source[cls.ENV_ENDPOINT_VAR].strip().rstrip("/")
         if not base_url.startswith(("https://", "http://")):
-            raise EvalRunnerError(
-                f"{cls.ENV_ENDPOINT_VAR} must start with https:// or http://"
-            )
+            raise EvalRunnerError(f"{cls.ENV_ENDPOINT_VAR} must start with https:// or http://")
 
         return cls(
             auth_credential=SecretStr(source[cls.ENV_AUTH_VAR].strip()),
@@ -178,9 +181,7 @@ class LiveEvalClient:
                 ) from exc
 
         if response.status_code < 200 or response.status_code >= 300:
-            raise EvalRunnerError(
-                f"Live eval endpoint returned HTTP {response.status_code}"
-            )
+            raise EvalRunnerError(f"Live eval endpoint returned HTTP {response.status_code}")
 
         try:
             body = response.json()
@@ -204,6 +205,10 @@ class EvalRunner:
     DEFAULT_CASES_PATH: ClassVar[Path] = Path(__file__).resolve().with_name("cases.json")
     DEFAULT_REPORT_PATH: ClassVar[Path] = Path("evals/REPORT.md")
     DEFAULT_RUNS: ClassVar[int] = 5
+    EVAL_BASE_URL: ClassVar[str] = "http://localhost:8000"
+    EVAL_OAUTH_ISSUER: ClassVar[str] = "https://idp.example.test"
+    EVAL_RESOURCE_URL: ClassVar[str] = "http://localhost:8000/mcp"
+    EVAL_TENANT_ID: ClassVar[str] = "tenant-eval"
     LIVE_SYSTEM_PROMPT: ClassVar[str] = (
         "You are an enterprise cloud FinOps assistant under strict AST and Decimal "
         "policy enforcement. Never invent numeric figures."
@@ -221,6 +226,12 @@ class EvalRunner:
         self._policy_path = policy_path
         self._live_client = live_client
         self._verifier = GroundedNumericVerifier()
+        self._signing_key = Ed25519PrivateKey.generate()
+        self._oauth_public_key_pem = (
+            self._signing_key.public_key()
+            .public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+            .decode("ascii")
+        )
         self._suite = self.load_suite(self._cases_path)
 
     @property
@@ -322,11 +333,28 @@ class EvalRunner:
             live_client=live_client,
         )
 
+    def _mint_bearer_token(self) -> str:
+        now = int(time.time())
+        claims = {
+            "iss": self.EVAL_OAUTH_ISSUER,
+            "aud": self.EVAL_RESOURCE_URL,
+            "sub": "eval-agent",
+            "client_id": "client-eval-agent",
+            "tenant_id": self.EVAL_TENANT_ID,
+            "scope": "sla:evaluate",
+            "iat": now,
+            "exp": now + 300,
+            "jti": secrets.token_hex(8),
+        }
+        return jwt.encode(claims, self._signing_key, algorithm="EdDSA")
+
     def _build_http_headers(self, spec: MCPHeaderSpec) -> dict[str, str]:
         headers: dict[str, str] = {
             "Accept": "application/json, text/event-stream",
             "MCP-Protocol-Version": spec.protocol_version,
         }
+        if spec.authenticated:
+            headers["Authorization"] = f"Bearer {self._mint_bearer_token()}"
         if spec.origin is not None:
             headers["Origin"] = spec.origin
         if spec.mcp_method is not None:
@@ -364,13 +392,16 @@ class EvalRunner:
 
         cfg = MCPServerConfig(
             hmac_secret=SecretStr(secrets.token_hex(32)),
+            oauth_issuer=self.EVAL_OAUTH_ISSUER,
+            resource_server_url=self.EVAL_RESOURCE_URL,
+            oauth_public_key_pem=self._oauth_public_key_pem,
             require_origin=True,
             policy_path=self._policy_path,
         )
         app = create_app(cfg)
         headers = self._build_http_headers(case.headers)
 
-        with TestClient(app) as client:
+        with TestClient(app, base_url=self.EVAL_BASE_URL) as client:
             if case.raw_body is not None:
                 headers_with_ct = {**headers, "Content-Type": "application/json"}
                 resp = client.post(

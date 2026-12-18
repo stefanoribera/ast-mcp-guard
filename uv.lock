@@ -42,6 +42,7 @@ dependencies = [
     { name = "mcp" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pydantic" },
+    { name = "pyjwt", extra = ["crypto"] },
 ]
 
 [package.dev-dependencies]
@@ -58,6 +59,7 @@ requires-dist = [
     { name = "mcp", specifier = "~=2.3.0" },
     { name = "psycopg", extras = ["binary"], specifier = "~=3.3.10" },
     { name = "pydantic", specifier = "~=2.14.4" },
+    { name = "pyjwt", extras = ["crypto"], specifier = "~=2.15.1" },
 ]
 
 [package.metadata.requires-dev]

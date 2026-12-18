@@ -341,4 +341,3 @@ class GroundedNumericVerifier(NumericVerifier):
                 )
             extracted.append(scalar)
         return tuple(extracted)
-

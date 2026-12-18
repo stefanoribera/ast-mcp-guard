@@ -1,20 +1,36 @@
 """Protocol, security, and MRTR round-trip tests for the MCP 2026-07-28 server."""
 
 import ast
+import asyncio
 import base64
 import json
 import secrets
+import time
 from decimal import Decimal
+from functools import cache
 from pathlib import Path
 
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from mcp.shared.exceptions import MCPError
 from mcp.shared.inbound import encode_header_value
+from mcp.types.jsonrpc import INVALID_REQUEST
 from pydantic import SecretStr
 
 from ast_mcp_guard.mcp import (
     ApprovalHandleExpiredError,
     ApprovalHandleInvalidError,
+    JWTAccessTokenVerifier,
     MCPConfigError,
     MCPConfigMissingSecretError,
     MCPGuardErrorCode,
@@ -23,9 +39,55 @@ from ast_mcp_guard.mcp import (
     StepBudgetExceededError,
     StepLimiter,
     create_app,
+    current_principal,
 )
 
 PROTOCOL_VERSION = "2026-07-28"
+TEST_BASE_URL = "http://localhost:8000"
+TEST_ISSUER = "https://idp.example.test"
+TEST_RESOURCE_URL = "http://localhost:8000/mcp"
+TEST_TENANT_ID = "tenant-protocol-test"
+
+
+@cache
+def _session_keypair() -> tuple[Ed25519PrivateKey, str]:
+    signing_key = Ed25519PrivateKey.generate()
+    public_pem = (
+        signing_key.public_key()
+        .public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+        .decode("ascii")
+    )
+    return signing_key, public_pem
+
+
+def _mint_token(
+    *,
+    subject: str = "agent-protocol-test",
+    tenant_id: str = TEST_TENANT_ID,
+    scopes: tuple[str, ...] = ("sla:evaluate",),
+    issuer: str = TEST_ISSUER,
+    audience: str | list[str] = TEST_RESOURCE_URL,
+    client_id: str | None = "client-protocol-test",
+) -> str:
+    signing_key, _ = _session_keypair()
+    now = int(time.time())
+    claims: dict[str, object] = {
+        "iss": issuer,
+        "aud": audience,
+        "sub": subject,
+        "tenant_id": tenant_id,
+        "scope": " ".join(scopes),
+        "iat": now,
+        "exp": now + 300,
+        "jti": secrets.token_hex(8),
+    }
+    if client_id is not None:
+        claims["client_id"] = client_id
+    return jwt.encode(claims, signing_key, algorithm="EdDSA")
+
+
+def _client(app: FastAPI, *, base_url: str = TEST_BASE_URL) -> TestClient:
+    return TestClient(app, base_url=base_url)
 
 
 def _make_config(
@@ -34,10 +96,23 @@ def _make_config(
     approval_ttl_seconds: int = 300,
     max_steps_per_trace: int = 5,
     max_request_body_bytes: int = 1_048_576,
+    oauth_issuer: str = TEST_ISSUER,
+    resource_server_url: str = TEST_RESOURCE_URL,
+    oauth_public_key_pem: str | None = None,
+    oauth_algorithms: tuple[str, ...] = ("EdDSA",),
+    allowed_hosts: tuple[str, ...] = ("127.0.0.1:*", "localhost:*", "[::1]:*"),
 ) -> MCPServerConfig:
+    _, default_public_pem = _session_keypair()
     return MCPServerConfig(
         hmac_secret=SecretStr(secrets.token_hex(32)),
+        oauth_issuer=oauth_issuer,
+        resource_server_url=resource_server_url,
+        oauth_public_key_pem=(
+            oauth_public_key_pem if oauth_public_key_pem is not None else default_public_pem
+        ),
+        oauth_algorithms=oauth_algorithms,
         require_origin=require_origin,
+        allowed_hosts=allowed_hosts,
         approval_ttl_seconds=approval_ttl_seconds,
         max_steps_per_trace=max_steps_per_trace,
         max_request_body_bytes=max_request_body_bytes,
@@ -57,6 +132,8 @@ def _mcp_headers(
     name: str | None = None,
     origin: str | None = "http://localhost:8000",
     protocol_version: str = PROTOCOL_VERSION,
+    bearer: str | None = None,
+    include_auth: bool = True,
     extra: dict[str, str] | None = None,
 ) -> dict[str, str]:
     headers: dict[str, str] = {
@@ -64,6 +141,9 @@ def _mcp_headers(
         "MCP-Protocol-Version": protocol_version,
         "Mcp-Method": method,
     }
+    if include_auth:
+        token_value = bearer if bearer is not None else _mint_token()
+        headers["Authorization"] = f"Bearer {token_value}"
     if origin is not None:
         headers["Origin"] = origin
     if name is not None:
@@ -133,7 +213,8 @@ def _base_claim_args(
 
 
 def test_config_fail_fast_secret_and_env_loading() -> None:
-    """Missing or weak HMAC secrets must fail fast without hardcoded fallbacks."""
+    """Missing or weak HMAC secrets and invalid OAuth settings must fail fast."""
+    _, public_pem = _session_keypair()
     with pytest.raises(MCPConfigMissingSecretError) as missing_exc:
         MCPServerConfig.from_env({})
     assert isinstance(missing_exc.value, KeyError)
@@ -142,19 +223,36 @@ def test_config_fail_fast_secret_and_env_loading() -> None:
     with pytest.raises(MCPConfigMissingSecretError):
         StatelessApprovalGate.from_env({})
 
+    with pytest.raises(MCPConfigError) as missing_oauth_exc:
+        MCPServerConfig.from_env({"AST_MCP_GUARD_HMAC_SECRET": secrets.token_hex(32)})
+    assert missing_oauth_exc.value.code == MCPGuardErrorCode.CONFIG_MISSING_ENV
+
+    base_env = {
+        "AST_MCP_GUARD_HMAC_SECRET": secrets.token_hex(32),
+        "AST_MCP_GUARD_OAUTH_ISSUER": TEST_ISSUER,
+        "AST_MCP_GUARD_RESOURCE_URL": TEST_RESOURCE_URL,
+        "AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM": public_pem,
+    }
+
     with pytest.raises(MCPConfigError) as short_exc:
-        MCPServerConfig.from_env({"AST_MCP_GUARD_HMAC_SECRET": "too-short"})
+        MCPServerConfig.from_env({**base_env, "AST_MCP_GUARD_HMAC_SECRET": "too-short"})
     assert short_exc.value.code == MCPGuardErrorCode.CONFIG_INVALID_VALUE
 
     with pytest.raises(MCPConfigError):
         MCPServerConfig(
             hmac_secret=SecretStr(secrets.token_hex(32)),
+            oauth_issuer=TEST_ISSUER,
+            resource_server_url=TEST_RESOURCE_URL,
+            oauth_public_key_pem=public_pem,
             allowed_origins=("*",),
         )
 
     with pytest.raises(MCPConfigError):
         MCPServerConfig(
             hmac_secret=SecretStr(secrets.token_hex(32)),
+            oauth_issuer=TEST_ISSUER,
+            resource_server_url=TEST_RESOURCE_URL,
+            oauth_public_key_pem=public_pem,
             approval_threshold_usd=500.5,  # type: ignore[arg-type]
         )
 
@@ -162,6 +260,14 @@ def test_config_fail_fast_secret_and_env_loading() -> None:
     cfg = MCPServerConfig.from_env(
         {
             "AST_MCP_GUARD_HMAC_SECRET": valid_secret,
+            "AST_MCP_GUARD_OAUTH_ISSUER": TEST_ISSUER,
+            "AST_MCP_GUARD_RESOURCE_URL": TEST_RESOURCE_URL,
+            "AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM": public_pem.replace("\n", "\\n"),
+            "AST_MCP_GUARD_OAUTH_ALGORITHMS": "EdDSA,ES256",
+            "AST_MCP_GUARD_REQUIRED_SCOPES": "sla:evaluate",
+            "AST_MCP_GUARD_APPROVER_SCOPE": "sla:approve",
+            "AST_MCP_GUARD_REQUIRE_ORIGIN": "true",
+            "AST_MCP_GUARD_ALLOWED_HOSTS": "127.0.0.1:*,localhost:*",
             "AST_MCP_GUARD_ALLOWED_ORIGINS": "https://finops.example.com,http://localhost:*",
             "AST_MCP_GUARD_APPROVAL_TTL_SECONDS": "120",
             "AST_MCP_GUARD_MAX_STEPS_PER_TRACE": "5",
@@ -173,15 +279,224 @@ def test_config_fail_fast_secret_and_env_loading() -> None:
     assert cfg.tools_list_ttl_ms == 60000
     assert cfg.tools_list_cache_scope == "private"
     assert cfg.allowed_origins == ("https://finops.example.com", "http://localhost:*")
+    assert cfg.oauth_algorithms == ("EdDSA", "ES256")
+    assert cfg.require_origin is True
+    assert cfg.allowed_hosts == ("127.0.0.1:*", "localhost:*")
 
     gate_from_env = StatelessApprovalGate.from_env({"AST_MCP_GUARD_HMAC_SECRET": valid_secret})
     assert gate_from_env.threshold_usd == Decimal("500.00")
 
 
+def test_oauth_config_validation_and_key_constraints() -> None:
+    """Validate issuer URLs, resource URLs, asymmetric key types/sizes, and strict booleans."""
+    _, ed_pem = _session_keypair()
+    ec_p256_pem = (
+        ec.generate_private_key(ec.SECP256R1())
+        .public_key()
+        .public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+        .decode("ascii")
+    )
+    ec_p384_pem = (
+        ec.generate_private_key(ec.SECP384R1())
+        .public_key()
+        .public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+        .decode("ascii")
+    )
+    rsa_2048_pem = (
+        rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        .public_key()
+        .public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+        .decode("ascii")
+    )
+    rsa_1024_pem = (
+        rsa.generate_private_key(public_exponent=65537, key_size=1024)  # noqa: S505
+        .public_key()
+        .public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+        .decode("ascii")
+    )
+    private_pem = (
+        Ed25519PrivateKey.generate()
+        .private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+        .decode("ascii")
+    )
+
+    assert (
+        _make_config(oauth_issuer="http://localhost:9000").oauth_issuer == "http://localhost:9000"
+    )
+    assert (
+        _make_config(oauth_issuer="http://127.0.0.1:9000").oauth_issuer == "http://127.0.0.1:9000"
+    )
+    assert _make_config(oauth_public_key_pem=ec_p256_pem, oauth_algorithms=("ES256",))
+    assert _make_config(oauth_public_key_pem=rsa_2048_pem, oauth_algorithms=("RS256",))
+
+    for bad_kwargs in (
+        {"oauth_issuer": "http://remote-idp.example.com"},
+        {"oauth_issuer": "https://idp.example.test?foo=bar"},
+        {"resource_server_url": "http://localhost:8000/api"},
+        {"resource_server_url": "http://localhost:8000/mcp/"},
+        {"oauth_public_key_pem": ec_p384_pem},
+        {"oauth_public_key_pem": rsa_1024_pem},
+        {"oauth_public_key_pem": private_pem},
+        {"oauth_public_key_pem": "not-a-pem"},
+        {"oauth_algorithms": ("none",)},
+        {"oauth_algorithms": ("HS256",)},
+        {"allowed_hosts": ("*",)},
+        {"allowed_hosts": ()},
+    ):
+        with pytest.raises(MCPConfigError):
+            _make_config(**bad_kwargs)  # type: ignore[arg-type]
+
+    base_env = {
+        "AST_MCP_GUARD_HMAC_SECRET": secrets.token_hex(32),
+        "AST_MCP_GUARD_OAUTH_ISSUER": TEST_ISSUER,
+        "AST_MCP_GUARD_RESOURCE_URL": TEST_RESOURCE_URL,
+        "AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM": ed_pem,
+    }
+    for bad_origin_flag in ("1", "yes", "TRUE", ""):
+        with pytest.raises(MCPConfigError):
+            MCPServerConfig.from_env({**base_env, "AST_MCP_GUARD_REQUIRE_ORIGIN": bad_origin_flag})
+
+    with pytest.raises(MCPConfigError):
+        MCPServerConfig.from_env({**base_env, "AST_MCP_GUARD_REQUIRED_SCOPES": "bad scope"})
+
+    with pytest.raises(MCPConfigError):
+        MCPServerConfig.from_env({**base_env, "AST_MCP_GUARD_APPROVER_SCOPE": "   "})
+
+
+def test_jwt_verifier_algorithms_claims_and_current_principal() -> None:
+    """Verify ES256/RS256/list-aud/azp handling, fail-closed rejections, and principal guard."""
+    ec_sk = ec.generate_private_key(ec.SECP256R1())
+    ec_pem = (
+        ec_sk.public_key()
+        .public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+        .decode("ascii")
+    )
+    rsa_sk = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    rsa_pem = (
+        rsa_sk.public_key()
+        .public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+        .decode("ascii")
+    )
+
+    now = int(time.time())
+    ec_cfg = _make_config(oauth_public_key_pem=ec_pem, oauth_algorithms=("ES256",))
+    ec_verifier = JWTAccessTokenVerifier(ec_cfg)
+    ec_jwt = jwt.encode(
+        {
+            "iss": TEST_ISSUER,
+            "aud": [TEST_RESOURCE_URL, "https://other.example.test/mcp"],
+            "sub": "agent-ec",
+            "azp": "azp-client",
+            "tenant_id": TEST_TENANT_ID,
+            "scope": "sla:evaluate sla:approve",
+            "iat": now,
+            "exp": now + 300,
+        },
+        ec_sk,
+        algorithm="ES256",
+    )
+    ec_access = asyncio.run(ec_verifier.verify_token(ec_jwt))
+    assert ec_access is not None
+    assert ec_access.client_id == "azp-client"
+    assert ec_access.resource == TEST_RESOURCE_URL
+    assert ec_access.claims == {"iss": TEST_ISSUER, "tenant_id": TEST_TENANT_ID}
+    assert ec_access.scopes == ["sla:evaluate", "sla:approve"]
+
+    rsa_cfg = _make_config(oauth_public_key_pem=rsa_pem, oauth_algorithms=("RS256",))
+    rsa_verifier = JWTAccessTokenVerifier(rsa_cfg)
+    rsa_jwt = jwt.encode(
+        {
+            "iss": TEST_ISSUER,
+            "aud": TEST_RESOURCE_URL,
+            "sub": "agent-rsa",
+            "tenant_id": TEST_TENANT_ID,
+            "scope": "sla:evaluate",
+            "iat": now,
+            "exp": now + 300,
+        },
+        rsa_sk,
+        algorithm="RS256",
+    )
+    rsa_access = asyncio.run(rsa_verifier.verify_token(rsa_jwt))
+    assert rsa_access is not None
+    assert rsa_access.client_id == "agent-rsa"
+
+    # Cross-algorithm/key mismatch must return None rather than raising TypeError.
+    assert asyncio.run(ec_verifier.verify_token(rsa_jwt)) is None
+
+    # Empty sub, blank tenant_id, or non-string scope must return None.
+    for bad_claims in (
+        {"sub": "  ", "tenant_id": TEST_TENANT_ID},
+        {"sub": "agent-ec", "tenant_id": "   "},
+        {"sub": "agent-ec", "tenant_id": TEST_TENANT_ID, "scope": ["sla:evaluate"]},
+    ):
+        bad_jwt = jwt.encode(
+            {
+                "iss": TEST_ISSUER,
+                "aud": TEST_RESOURCE_URL,
+                "iat": now,
+                "exp": now + 300,
+                **bad_claims,
+            },
+            ec_sk,
+            algorithm="ES256",
+        )
+        assert asyncio.run(ec_verifier.verify_token(bad_jwt)) is None
+
+    with pytest.raises(MCPError) as unauth_exc:
+        current_principal()
+    assert unauth_exc.value.code == INVALID_REQUEST
+
+
+def test_public_metadata_route_isolation_and_host_allowlist() -> None:
+    """Only /healthz and RFC 9728 metadata are public; /mcp* and invalid Host fail closed."""
+    app = create_app(_make_config())
+    with _client(app) as client:
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/.well-known/oauth-protected-resource/mcp").status_code == 200
+        assert (
+            client.post(
+                "/mcp",
+                headers=_mcp_headers(method="tools/list", include_auth=False),
+                json=_tools_list_body(),
+                follow_redirects=False,
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/mcp/",
+                headers=_mcp_headers(method="tools/list", include_auth=False),
+                json=_tools_list_body(),
+                follow_redirects=False,
+            ).status_code
+            == 404
+        )
+        assert (
+            client.post(
+                "/mcp/",
+                headers=_mcp_headers(method="tools/list"),
+                json=_tools_list_body(),
+                follow_redirects=False,
+            ).status_code
+            == 404
+        )
+        assert client.post("/mcp/extra", follow_redirects=False).status_code == 404
+
+    bad_host_app = create_app(_make_config())
+    with _client(bad_host_app, base_url="http://evil.example.com") as bad_host_client:
+        bad_host = bad_host_client.post(
+            "/mcp",
+            headers=_mcp_headers(method="tools/list"),
+            json=_tools_list_body(),
+        )
+        assert bad_host.status_code == 421
+
+
 def test_healthz_and_sep2549_tools_list() -> None:
     """Verify /healthz, SEP-2549 ttlMs/cacheScope on tools/list, and zero Mcp-Session-Id."""
     app = create_app(_make_config())
-    with TestClient(app) as client:
+    with _client(app) as client:
         health = client.get("/healthz")
         assert health.status_code == 200
         assert health.json() == {"status": "ok", "protocol_version": PROTOCOL_VERSION}
@@ -205,7 +520,7 @@ def test_healthz_and_sep2549_tools_list() -> None:
 def test_stateless_invariants_reject_sse_get_initialize_and_session_id() -> None:
     """Reject /sse, non-POST /mcp, initialize handshake, and Mcp-Session-Id."""
     app = create_app(_make_config())
-    with TestClient(app) as client:
+    with _client(app) as client:
         sse_resp = client.get("/sse")
         assert sse_resp.status_code == 404
 
@@ -256,7 +571,7 @@ def test_stateless_invariants_reject_sse_get_initialize_and_session_id() -> None
 def test_origin_allowlist_dns_rebinding_defense() -> None:
     """Reject disallowed, spoofed, null, duplicate, or missing-when-required Origins."""
     app = create_app(_make_config(require_origin=False))
-    with TestClient(app) as client:
+    with _client(app) as client:
         for bad_origin in (
             "https://attacker.example.com",
             "null",
@@ -283,7 +598,7 @@ def test_origin_allowlist_dns_rebinding_defense() -> None:
             assert ok.status_code == 200
 
     strict_app = create_app(_make_config(require_origin=True))
-    with TestClient(strict_app) as strict_client:
+    with _client(strict_app) as strict_client:
         no_origin = strict_client.post(
             "/mcp",
             headers=_mcp_headers(method="tools/list", origin=None),
@@ -296,10 +611,14 @@ def test_origin_allowlist_dns_rebinding_defense() -> None:
 def test_sep2243_header_body_matching_and_malformed_requests() -> None:
     """Enforce strict SEP-2243 parity for MCP-Protocol-Version, Mcp-Method, and Mcp-Name."""
     app = create_app(_make_config(max_request_body_bytes=4096))
-    with TestClient(app) as client:
+    with _client(app) as client:
         missing_ver = client.post(
             "/mcp",
-            headers={"Origin": "http://localhost:8000", "Mcp-Method": "tools/list"},
+            headers={
+                "Authorization": f"Bearer {_mint_token()}",
+                "Origin": "http://localhost:8000",
+                "Mcp-Method": "tools/list",
+            },
             json=_tools_list_body(),
         )
         assert missing_ver.status_code == 400
@@ -373,6 +692,7 @@ def test_sep2243_header_body_matching_and_malformed_requests() -> None:
         malformed_sentinel = client.post(
             "/mcp",
             headers={
+                "Authorization": f"Bearer {_mint_token()}",
                 "Origin": "http://localhost:8000",
                 "MCP-Protocol-Version": PROTOCOL_VERSION,
                 "Mcp-Method": "tools/call",
@@ -390,6 +710,7 @@ def test_sep2243_header_body_matching_and_malformed_requests() -> None:
         valid_sentinel = client.post(
             "/mcp",
             headers={
+                "Authorization": f"Bearer {_mint_token()}",
                 "Origin": "http://localhost:8000",
                 "Accept": "application/json, text/event-stream",
                 "MCP-Protocol-Version": PROTOCOL_VERSION,
@@ -422,7 +743,7 @@ def test_sep2243_header_body_matching_and_malformed_requests() -> None:
 def test_valid_tool_calls_below_and_at_threshold_plus_engine_errors() -> None:
     """Verify deterministic Decimal evaluations <= 500 USD and fail-closed engine errors."""
     app = create_app(_make_config())
-    with TestClient(app) as client:
+    with _client(app) as client:
         allow_200 = client.post(
             "/mcp",
             headers=_mcp_headers(method="tools/call", name="evaluate_sla_credit"),
@@ -540,7 +861,7 @@ def test_valid_tool_calls_below_and_at_threshold_plus_engine_errors() -> None:
 def test_step_budget_exhaustion_per_trace_id() -> None:
     """Enforce hard max_steps=5 per trace_id while isolating distinct traces."""
     app = create_app(_make_config(max_steps_per_trace=5))
-    with TestClient(app) as client:
+    with _client(app) as client:
         for step in range(1, 6):
             resp = client.post(
                 "/mcp",
@@ -719,7 +1040,7 @@ def test_full_mrtr_approval_round_trip_and_decline_via_http() -> None:
         observed_uptime_pct="99.50",
     )
 
-    with TestClient(app) as client:
+    with _client(app) as client:
         round1 = client.post(
             "/mcp",
             headers=_mcp_headers(method="tools/call", name="evaluate_sla_credit"),

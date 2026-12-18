@@ -6,8 +6,22 @@ from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
 from typing import ClassVar, Literal
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.asymmetric.ec import SECP256R1, EllipticCurvePublicKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
+from pydantic import (
+    AnyHttpUrl,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationError,
+    field_validator,
+)
 
 from ast_mcp_guard.engine.errors import NumericVerificationError
 from ast_mcp_guard.engine.numeric_verifier import GroundedNumericVerifier
@@ -67,6 +81,20 @@ class MCPServerConfig(BaseModel):
     ENV_MAX_STEPS_PER_TRACE: ClassVar[str] = "AST_MCP_GUARD_MAX_STEPS_PER_TRACE"
     ENV_TOOLS_LIST_TTL_MS: ClassVar[str] = "AST_MCP_GUARD_TOOLS_LIST_TTL_MS"
     ENV_TOOLS_LIST_CACHE_SCOPE: ClassVar[str] = "AST_MCP_GUARD_TOOLS_LIST_CACHE_SCOPE"
+    ENV_OAUTH_ISSUER: ClassVar[str] = "AST_MCP_GUARD_OAUTH_ISSUER"
+    ENV_RESOURCE_URL: ClassVar[str] = "AST_MCP_GUARD_RESOURCE_URL"
+    ENV_OAUTH_PUBLIC_KEY_PEM: ClassVar[str] = "AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM"
+    ENV_OAUTH_ALGORITHMS: ClassVar[str] = "AST_MCP_GUARD_OAUTH_ALGORITHMS"
+    ENV_REQUIRED_SCOPES: ClassVar[str] = "AST_MCP_GUARD_REQUIRED_SCOPES"
+    ENV_APPROVER_SCOPE: ClassVar[str] = "AST_MCP_GUARD_APPROVER_SCOPE"
+    ENV_REQUIRE_ORIGIN: ClassVar[str] = "AST_MCP_GUARD_REQUIRE_ORIGIN"
+    ENV_ALLOWED_HOSTS: ClassVar[str] = "AST_MCP_GUARD_ALLOWED_HOSTS"
+    ALLOWED_OAUTH_ALGORITHMS: ClassVar[frozenset[str]] = frozenset({"EdDSA", "ES256", "RS256"})
+    DEFAULT_OAUTH_ALGORITHMS: ClassVar[tuple[str, ...]] = ("EdDSA",)
+    DEFAULT_REQUIRED_SCOPES: ClassVar[tuple[str, ...]] = ("sla:evaluate",)
+    DEFAULT_APPROVER_SCOPE: ClassVar[str] = "sla:approve"
+    DEFAULT_ALLOWED_HOSTS: ClassVar[tuple[str, ...]] = ("127.0.0.1:*", "localhost:*", "[::1]:*")
+    MIN_RSA_KEY_BITS: ClassVar[int] = 2048
     MIN_HMAC_SECRET_BYTES: ClassVar[int] = 32
     DEFAULT_ALLOWED_ORIGINS: ClassVar[tuple[str, ...]] = (
         "http://127.0.0.1",
@@ -87,8 +115,15 @@ class MCPServerConfig(BaseModel):
     server_name: str = Field(default="ast-mcp-guard", min_length=1)
     server_version: str = Field(default="0.1.0", min_length=1)
     hmac_secret: SecretStr
+    oauth_issuer: str
+    resource_server_url: str
+    oauth_public_key_pem: str
+    oauth_algorithms: tuple[str, ...] = DEFAULT_OAUTH_ALGORITHMS
+    required_scopes: tuple[str, ...] = DEFAULT_REQUIRED_SCOPES
+    approver_scope: str = DEFAULT_APPROVER_SCOPE
     allowed_origins: tuple[str, ...] = DEFAULT_ALLOWED_ORIGINS
     require_origin: bool = False
+    allowed_hosts: tuple[str, ...] = DEFAULT_ALLOWED_HOSTS
     policy_path: Path = DEFAULT_POLICY_PATH
     postgres_dsn: SecretStr | None = None
     default_policy_id: str = Field(default="finops_sla_v1", min_length=1)
@@ -119,6 +154,186 @@ class MCPServerConfig(BaseModel):
                 {"min_bytes": cls.MIN_HMAC_SECRET_BYTES, "actual_bytes": encoded_len},
             )
         return value
+
+    @staticmethod
+    def _has_control_or_whitespace(value: str) -> bool:
+        return any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+    @classmethod
+    def _validate_http_url(cls, raw: str, field_name: str) -> tuple[str, str, str | None]:
+        stripped = raw.strip()
+        if not stripped or cls._has_control_or_whitespace(stripped):
+            raise MCPConfigError(
+                MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                f"{field_name} must be a non-empty URL without whitespace or control characters",
+            )
+        parsed = urlsplit(stripped)
+        if not parsed.hostname or parsed.query or parsed.fragment:
+            raise MCPConfigError(
+                MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                f"{field_name} must be an absolute URL without query or fragment",
+            )
+        if parsed.username is not None or parsed.password is not None:
+            raise MCPConfigError(
+                MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                f"{field_name} must not contain userinfo credentials",
+            )
+        try:
+            AnyHttpUrl(stripped)
+        except ValidationError as exc:
+            raise MCPConfigError(
+                MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                f"{field_name} is not a valid HTTP(S) URL",
+            ) from exc
+        return stripped, parsed.scheme.lower(), parsed.hostname.lower()
+
+    @field_validator("oauth_issuer")
+    @classmethod
+    def _validate_oauth_issuer(cls, value: str) -> str:
+        stripped, scheme, hostname = cls._validate_http_url(value, "oauth_issuer")
+        if scheme != "https" and not (scheme == "http" and hostname in ("localhost", "127.0.0.1")):
+            raise MCPConfigError(
+                MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                (
+                    "oauth_issuer must use https:// "
+                    "(http:// is allowed only for localhost or 127.0.0.1)"
+                ),
+            )
+        return stripped
+
+    @field_validator("resource_server_url")
+    @classmethod
+    def _validate_resource_server_url(cls, value: str) -> str:
+        stripped, scheme, _hostname = cls._validate_http_url(value, "resource_server_url")
+        if scheme not in ("http", "https") or not stripped.endswith("/mcp"):
+            raise MCPConfigError(
+                MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                "resource_server_url must be an absolute http(s) URL ending in /mcp",
+            )
+        return stripped
+
+    @field_validator("oauth_public_key_pem")
+    @classmethod
+    def _validate_oauth_public_key_pem(cls, value: str) -> str:
+        normalized = value.strip().replace("\\n", "\n")
+        if not normalized:
+            raise MCPConfigError(
+                MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                "oauth_public_key_pem must not be empty",
+            )
+        try:
+            public_key = load_pem_public_key(normalized.encode("utf-8"))
+        except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
+            raise MCPConfigError(
+                MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                "oauth_public_key_pem must be a valid PEM-encoded public key",
+            ) from exc
+
+        if isinstance(public_key, Ed25519PublicKey):
+            return normalized
+        if isinstance(public_key, EllipticCurvePublicKey):
+            if not isinstance(public_key.curve, SECP256R1):
+                raise MCPConfigError(
+                    MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                    "EC public key must use curve P-256 (SECP256R1)",
+                )
+            return normalized
+        if isinstance(public_key, RSAPublicKey):
+            if public_key.key_size < cls.MIN_RSA_KEY_BITS:
+                raise MCPConfigError(
+                    MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                    f"RSA public key must be at least {cls.MIN_RSA_KEY_BITS} bits",
+                )
+            return normalized
+        raise MCPConfigError(
+            MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+            "oauth_public_key_pem must be Ed25519, EC P-256, or RSA >= 2048 bits",
+        )
+
+    @field_validator("oauth_algorithms")
+    @classmethod
+    def _validate_oauth_algorithms(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if not value:
+            raise MCPConfigError(
+                MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                "oauth_algorithms must contain at least one asymmetric algorithm",
+            )
+        normalized: list[str] = []
+        for entry in value:
+            stripped = entry.strip()
+            if not stripped or stripped not in cls.ALLOWED_OAUTH_ALGORITHMS:
+                raise MCPConfigError(
+                    MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                    (
+                        f"Unsupported OAuth JWT algorithm: {stripped!r}; "
+                        f"allowed: {sorted(cls.ALLOWED_OAUTH_ALGORITHMS)}"
+                    ),
+                )
+            normalized.append(stripped)
+        return tuple(dict.fromkeys(normalized))
+
+    @field_validator("required_scopes")
+    @classmethod
+    def _validate_required_scopes(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if not value:
+            raise MCPConfigError(
+                MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                "required_scopes must not be empty",
+            )
+        normalized: list[str] = []
+        for entry in value:
+            stripped = entry.strip()
+            if not stripped or cls._has_control_or_whitespace(stripped):
+                raise MCPConfigError(
+                    MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                    "required_scopes entries must be non-empty tokens without whitespace",
+                )
+            normalized.append(stripped)
+        return tuple(dict.fromkeys(normalized))
+
+    @field_validator("approver_scope")
+    @classmethod
+    def _validate_approver_scope(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped or cls._has_control_or_whitespace(stripped):
+            raise MCPConfigError(
+                MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                "approver_scope must be a non-empty token without whitespace",
+            )
+        return stripped
+
+    @field_validator("require_origin", mode="before")
+    @classmethod
+    def _validate_require_origin(cls, value: object) -> bool:
+        if not isinstance(value, bool):
+            raise MCPConfigError(
+                MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                "require_origin must be a boolean",
+            )
+        return value
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def _validate_allowed_hosts(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if not value:
+            raise MCPConfigError(
+                MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                "allowed_hosts must contain at least one explicit host",
+            )
+        normalized: list[str] = []
+        for entry in value:
+            stripped = entry.strip()
+            if (
+                not stripped
+                or cls._has_control_or_whitespace(stripped)
+                or stripped.lower() in ("*", "*:*", "null")
+            ):
+                raise MCPConfigError(
+                    MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                    f"Invalid or wildcard host in allowed_hosts: {stripped!r}",
+                )
+            normalized.append(stripped)
+        return tuple(dict.fromkeys(normalized))
 
     @field_validator("allowed_origins")
     @classmethod
@@ -205,6 +420,41 @@ class MCPServerConfig(BaseModel):
             ) from exc
 
     @classmethod
+    def _parse_required_env_str(cls, source: Mapping[str, str], key: str) -> str:
+        if key not in source:
+            raise MCPConfigError(
+                MCPGuardErrorCode.CONFIG_MISSING_ENV,
+                f"Required environment variable {key} is not set",
+                {"env_var": key},
+            )
+        stripped = source[key].strip()
+        if not stripped:
+            raise MCPConfigError(
+                MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                f"Environment variable {key} must not be empty",
+                {"env_var": key},
+            )
+        return stripped
+
+    @classmethod
+    def _parse_csv_env(
+        cls,
+        source: Mapping[str, str],
+        key: str,
+        default: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        if key not in source:
+            return default
+        parsed = tuple(part.strip() for part in source[key].split(",") if part.strip())
+        if not parsed:
+            raise MCPConfigError(
+                MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                f"Environment variable {key} must list at least one value",
+                {"env_var": key},
+            )
+        return parsed
+
+    @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> MCPServerConfig:
         """Load server configuration from environment variables with fail-fast secret checks."""
         source = os.environ if env is None else env
@@ -217,18 +467,37 @@ class MCPServerConfig(BaseModel):
                 {"env_var": cls.ENV_HMAC_SIGNING_VAR},
             ) from exc
 
-        allowed_origins = cls.DEFAULT_ALLOWED_ORIGINS
-        if cls.ENV_ALLOWED_ORIGINS in source:
-            raw_origins = source[cls.ENV_ALLOWED_ORIGINS]
-            allowed_origins = tuple(
-                part.strip() for part in raw_origins.split(",") if part.strip()
-            )
-            if not allowed_origins:
+        oauth_issuer = cls._parse_required_env_str(source, cls.ENV_OAUTH_ISSUER)
+        resource_server_url = cls._parse_required_env_str(source, cls.ENV_RESOURCE_URL)
+        oauth_public_key_pem = cls._parse_required_env_str(source, cls.ENV_OAUTH_PUBLIC_KEY_PEM)
+        oauth_algorithms = cls._parse_csv_env(
+            source, cls.ENV_OAUTH_ALGORITHMS, cls.DEFAULT_OAUTH_ALGORITHMS
+        )
+        required_scopes = cls._parse_csv_env(
+            source, cls.ENV_REQUIRED_SCOPES, cls.DEFAULT_REQUIRED_SCOPES
+        )
+        approver_scope = cls.DEFAULT_APPROVER_SCOPE
+        if cls.ENV_APPROVER_SCOPE in source:
+            approver_scope = cls._parse_required_env_str(source, cls.ENV_APPROVER_SCOPE)
+
+        require_origin = False
+        if cls.ENV_REQUIRE_ORIGIN in source:
+            raw_require_origin = source[cls.ENV_REQUIRE_ORIGIN].strip()
+            if raw_require_origin == "true":
+                require_origin = True
+            elif raw_require_origin == "false":
+                require_origin = False
+            else:
                 raise MCPConfigError(
                     MCPGuardErrorCode.CONFIG_INVALID_VALUE,
-                    f"Environment variable {cls.ENV_ALLOWED_ORIGINS} must list at least one origin",
-                    {"env_var": cls.ENV_ALLOWED_ORIGINS},
+                    f"Environment variable {cls.ENV_REQUIRE_ORIGIN} must be 'true' or 'false'",
+                    {"env_var": cls.ENV_REQUIRE_ORIGIN},
                 )
+
+        allowed_hosts = cls._parse_csv_env(source, cls.ENV_ALLOWED_HOSTS, cls.DEFAULT_ALLOWED_HOSTS)
+        allowed_origins = cls._parse_csv_env(
+            source, cls.ENV_ALLOWED_ORIGINS, cls.DEFAULT_ALLOWED_ORIGINS
+        )
 
         policy_path = cls.DEFAULT_POLICY_PATH
         if cls.ENV_POLICY_PATH in source:
@@ -288,7 +557,15 @@ class MCPServerConfig(BaseModel):
         try:
             return cls(
                 hmac_secret=SecretStr(secret_raw),
+                oauth_issuer=oauth_issuer,
+                resource_server_url=resource_server_url,
+                oauth_public_key_pem=oauth_public_key_pem,
+                oauth_algorithms=oauth_algorithms,
+                required_scopes=required_scopes,
+                approver_scope=approver_scope,
                 allowed_origins=allowed_origins,
+                require_origin=require_origin,
+                allowed_hosts=allowed_hosts,
                 policy_path=policy_path,
                 postgres_dsn=postgres_dsn,
                 approval_ttl_seconds=approval_ttl_seconds,

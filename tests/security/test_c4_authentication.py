@@ -12,8 +12,6 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from sec_contract import Contract, SecurityHarness, list_tools
 
-pytestmark = pytest.mark.xfail(strict=True, reason="C4 open: docs/security/AUDIT-2026-12.md#c4")
-
 
 def test_mcp_requires_bearer_token(tmp_path: Path) -> None:
     harness = SecurityHarness(tmp_path, with_facts=False)

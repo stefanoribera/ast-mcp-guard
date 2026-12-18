@@ -94,11 +94,12 @@ Enterprise Cloud FinOps agents that evaluate SLA credit and refund claims via ra
 
 | Specification Capability | Requirement Enforced | Implementation | Fail-Closed Behavior |
 | --- | --- | --- | --- |
+| **OAuth 2.1 Resource Server (`RFC 9728`)** | Asymmetric JWT bearer auth (`EdDSA`/`ES256`/`RS256` only) on `/mcp`; requires `iss`, `aud` (`validate_token_resource=True`), `exp`, `iat`, `sub`, `tenant_id`, and `sla:evaluate` scope; publishes `/.well-known/oauth-protected-resource/mcp`. | [`auth.py`](src/ast_mcp_guard/mcp/auth.py), [`server.py`](src/ast_mcp_guard/mcp/server.py) | Missing/invalid/`none`/`HS*` tokens return HTTP `401` with `WWW-Authenticate` `resource_metadata`; missing required scope returns HTTP `403`. |
 | **Stateless Core (`2026-07-28`)** | `stateless_http=True`, `json_response=True`, zero `initialize` handshake, zero `Mcp-Session-Id`, zero `GET /sse`, stateless `params._meta` (`io.modelcontextprotocol/protocolVersion`, `io.modelcontextprotocol/clientCapabilities`). | [`server.py`](src/ast_mcp_guard/mcp/server.py), [`protocol_firewall.py`](src/ast_mcp_guard/mcp/protocol_firewall.py) | `GET /sse` and `initialize` return HTTP `404` (`-32601`); `notifications/initialized` returns HTTP `400` (`-32600`); inbound `Mcp-Session-Id` returns HTTP `400` (`SESSION_HEADER_FORBIDDEN`); outbound session headers are stripped. |
 | **`SEP-2243` Header / Body Firewall** | Exact parity between `MCP-Protocol-Version` (`2026-07-28` + `_meta`), `Mcp-Method` (`== body.method`), and `Mcp-Name` (`decode_header_value` Base64-sentinel aware `== params.name`). | [`protocol_firewall.py`](src/ast_mcp_guard/mcp/protocol_firewall.py) | Duplicate routing headers, ASCII control characters, missing headers, or header/body mismatches return HTTP `400` (`HEADER_MISMATCH`, `-32001`) or `-32000` (`UNSUPPORTED_PROTOCOL_VERSION`). |
 | **`SEP-2322` / `SEP-2567` MRTR HMAC Approval Gate** | Credits `> 500.00 USD` pause via `InputRequiredResult` (`resultType: "input_required"`, `ElicitRequestFormParams`) carrying an HMAC-SHA256 `approval_handle` (`amg_v1.<claims>.<sig>`). | [`approval_gate.py`](src/ast_mcp_guard/mcp/approval_gate.py) | Handle binds `trace_id`, `tool_name`, canonical `args_sha256`, `policy_id`, `net_credit_usd`, `iat`, `exp`, and `nonce`. Forged, tampered, mismatched, or expired handles fail closed with `APPROVAL_HANDLE_INVALID` / `APPROVAL_HANDLE_EXPIRED`. |
 | **`SEP-2549` Cacheable `tools/list`** | `tools/list` emits explicit `CacheHint` and `ListToolsResult` cache metadata (`ttlMs=300000`, `cacheScope="public"` by default). | [`server.py`](src/ast_mcp_guard/mcp/server.py), [`config.py`](src/ast_mcp_guard/mcp/config.py) | Configurable via `AST_MCP_GUARD_TOOLS_LIST_TTL_MS` and `AST_MCP_GUARD_TOOLS_LIST_CACHE_SCOPE` (`public` \| `private`); invalid values fail fast at startup (`CONFIG_INVALID_VALUE`). |
-| **`Origin` Validation** | Explicit allowlist matching scheme, host, and optional port wildcard (`:*`) to block cross-origin DNS-rebinding attacks. | [`protocol_firewall.py`](src/ast_mcp_guard/mcp/protocol_firewall.py), [`config.py`](src/ast_mcp_guard/mcp/config.py) | Rejects `*`, `Origin: null`, duplicate `Origin` headers, control chars, and non-allowlisted origins with HTTP `403` (`ORIGIN_FORBIDDEN`). |
+| **`Origin` & `Host` Validation** | Explicit `Origin` and DNS-rebinding `Host` allowlists (`TransportSecuritySettings`) matching scheme, host, and optional port wildcard (`:*`). | [`protocol_firewall.py`](src/ast_mcp_guard/mcp/protocol_firewall.py), [`server.py`](src/ast_mcp_guard/mcp/server.py), [`config.py`](src/ast_mcp_guard/mcp/config.py) | Rejects `*`, `Origin: null`, duplicate `Origin` headers, control chars, and non-allowlisted origins with HTTP `403` (`ORIGIN_FORBIDDEN`), and disallowed `Host` headers with HTTP `421`. |
 
 ---
 
@@ -135,6 +136,49 @@ Optional `--mode live` executes the same 30-case suite against any OpenAI-compat
 
 ---
 
+## Authentication
+
+Every `/mcp` request requires an OAuth 2.1 `Authorization: Bearer <jwt>` access token verified by `JWTAccessTokenVerifier` ([`auth.py`](src/ast_mcp_guard/mcp/auth.py)) via `mcp.server.lowlevel.Server.streamable_http_app`:
+
+- **Asymmetric algorithms only:** `EdDSA` (default), `ES256` (EC P-256), and `RS256` (RSA >= 2048 bits). Symmetric `HS*` and unsigned `none` tokens are rejected fail-closed.
+- **Required claims & binding:** `iss` (`AST_MCP_GUARD_OAUTH_ISSUER`), `aud` (`AST_MCP_GUARD_RESOURCE_URL`, enforced with `validate_token_resource=True`), `exp`, `iat`, `sub`, non-empty `tenant_id`, and required scope `sla:evaluate` (`AST_MCP_GUARD_REQUIRED_SCOPES`).
+- **Public endpoints:** Only `/healthz` and RFC 9728 protected-resource metadata (`/.well-known/oauth-protected-resource/mcp`) are unauthenticated.
+- **DNS-rebinding protection:** `TransportSecuritySettings` enforces an explicit `Host` allowlist (`AST_MCP_GUARD_ALLOWED_HOSTS`, default `127.0.0.1:*,localhost:*,[::1]:*`) and `Origin` allowlist (`AST_MCP_GUARD_ALLOWED_ORIGINS`), rejecting disallowed `Host` headers with HTTP `421`.
+
+For local development, generate an ephemeral in-memory Ed25519 keypair, export the public key PEM, and mint a short-lived dev bearer token without writing private keys to disk:
+
+```bash
+eval "$(uv run python -c '
+import secrets, time, jwt
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+sk = Ed25519PrivateKey.generate()
+pub = sk.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode("ascii")
+now = int(time.time())
+tok = jwt.encode(
+    {
+        "iss": "https://idp.example.invalid",
+        "aud": "http://localhost:8000/mcp",
+        "sub": "dev-agent",
+        "client_id": "dev-client",
+        "tenant_id": "tenant-dev",
+        "scope": "sla:evaluate",
+        "iat": now,
+        "exp": now + 900,
+    },
+    sk,
+    algorithm="EdDSA",
+)
+print(f"export AST_MCP_GUARD_OAUTH_ISSUER=https://idp.example.invalid")
+print(f"export AST_MCP_GUARD_RESOURCE_URL=http://localhost:8000/mcp")
+print(f"export AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM={pub!r}")
+print(f"export DEV_BEARER_TOKEN={tok!r}")
+')"
+```
+
+---
+
 ## Quickstart
 
 ### 1. 60-Second Zero-DB Quickstart
@@ -145,20 +189,23 @@ Requires [`uv`](https://docs.astral.sh/uv/) (`>= 0.13.5`) and Python `3.14` (pin
 # 1. Install pinned dependencies from uv.lock
 uv sync --locked --dev
 
-# 2. Export a fail-fast >=32-byte HMAC signing secret and start the stateless MCP server
+# 2. Export a fail-fast >=32-byte HMAC signing secret + ephemeral Ed25519 OAuth env vars above, then start the server
 export AST_MCP_GUARD_HMAC_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+export AST_MCP_GUARD_REQUIRE_ORIGIN=true
 uv run uvicorn ast_mcp_guard.mcp.server:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-In a second terminal, verify `/healthz` and submit a compliant stateless MCP `2026-07-28` `tools/call` request:
+In a second terminal (with `DEV_BEARER_TOKEN` exported from the snippet above), verify `/healthz` and submit a compliant stateless MCP `2026-07-28` `tools/call` request:
 
 ```bash
-# Health check
+# Health check and OAuth 2.0 Protected Resource Metadata (public)
 curl -fsS http://127.0.0.1:8000/healthz
 # -> {"status":"ok","protocol_version":"2026-07-28"}
+curl -fsS http://127.0.0.1:8000/.well-known/oauth-protected-resource/mcp
 
 # Deterministic SLA credit evaluation ($2,000.00 invoice, 60/43200 min downtime -> 99.8611% -> 20% = $400.00)
-curl -fsS -X POST http://127.0.0.1:8000/mcp \
+curl -fsS -X POST http://localhost:8000/mcp \
+  -H "Authorization: Bearer ${DEV_BEARER_TOKEN}" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
   -H "Origin: http://localhost:8000" \
@@ -201,8 +248,9 @@ The production stack ([`compose.yml`](compose.yml), [`Dockerfile`](Dockerfile), 
 # 1. Create a local .env from the placeholder template (never commit .env)
 cp .env.example .env
 
-# 2. Populate strong secrets in .env for:
+# 2. Populate strong secrets and OAuth verifier settings in .env for:
 #    - AST_MCP_GUARD_HMAC_SECRET (>= 32 bytes)
+#    - AST_MCP_GUARD_OAUTH_ISSUER & AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM
 #    - POSTGRES_PASSWORD
 #    - AST_MCP_GUARD_POSTGRES_DSN (postgresql://finops_guard_app:<password>@postgres:5432/ast_mcp_guard)
 

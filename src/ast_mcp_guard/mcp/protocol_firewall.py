@@ -213,8 +213,7 @@ class ProtocolFirewall:
                     http_status=cls.HTTP_BAD_REQUEST,
                     jsonrpc_code=HEADER_MISMATCH,
                     message=(
-                        f"{MCP_NAME_HEADER} header does not match "
-                        f"JSON-RPC body params.{name_key}"
+                        f"{MCP_NAME_HEADER} header does not match JSON-RPC body params.{name_key}"
                     ),
                     data={"code": str(MCPGuardErrorCode.HEADER_MISMATCH)},
                 )
@@ -414,7 +413,7 @@ class ProtocolFirewallMiddleware:
         try:
             text = body_bytes.decode("utf-8")
             decoded = json.loads(text)
-        except (UnicodeDecodeError, ValueError, RecursionError):
+        except UnicodeDecodeError, ValueError, RecursionError:
             return (
                 None,
                 FirewallRejection(
