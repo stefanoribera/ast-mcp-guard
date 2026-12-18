@@ -1,24 +1,38 @@
 """Stateless MCP 2026-07-28 Streamable HTTP server wired to the FinOps policy engine."""
 
+import hmac
 import json
+import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import ClassVar, NoReturn
 
 import mcp.types as types
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from mcp.server.auth.provider import TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.caching import CacheHint
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
+from mcp.server.request_state import RequestStateBoundary, RequestStateSecurity
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import MCPError
 from mcp.types.jsonrpc import INVALID_PARAMS
 from pydantic import AnyHttpUrl, ValidationError
 
+from ast_mcp_guard.approvals import (
+    ApprovalConflictError,
+    ApprovalDecisionRequest,
+    ApprovalRecord,
+    ApprovalRepository,
+    ApprovalStatus,
+    ApprovalValidator,
+    InMemoryApprovalRepository,
+    PostgresApprovalRepository,
+)
 from ast_mcp_guard.engine.errors import (
     CreditLedgerError,
     EngineErrorCode,
@@ -46,9 +60,9 @@ from ast_mcp_guard.ledger import (
     SettlementResult,
 )
 from ast_mcp_guard.mcp.approval_gate import (
+    ApprovalGate,
     ApprovalGateError,
     ApprovalResponseInvalidError,
-    StatelessApprovalGate,
 )
 from ast_mcp_guard.mcp.auth import (
     AuthenticatedPrincipal,
@@ -82,14 +96,18 @@ class GuardMCPServer:
         policy_store: PolicyStore | None = None,
         facts_provider: FactsProvider | None = None,
         credit_ledger: CreditLedger | None = None,
+        approval_repository: ApprovalRepository | None = None,
         now_fn: Callable[[], datetime] | None = None,
         step_limiter: StepLimiter | None = None,
-        approval_gate: StatelessApprovalGate | None = None,
+        approval_gate: ApprovalGate | None = None,
         verifier: GroundedNumericVerifier | None = None,
     ) -> None:
         """Initialize the guarded MCP server and register tools and SEP-2549 cache hints."""
         self._config = config
         self._verifier = verifier if verifier is not None else GroundedNumericVerifier()
+        self._now_fn: Callable[[], datetime] = (
+            now_fn if now_fn is not None else lambda: datetime.now(UTC)
+        )
         if policy_store is not None:
             self._policy_store = policy_store
         elif config.postgres_dsn is not None:
@@ -115,10 +133,17 @@ class GuardMCPServer:
         else:
             self._credit_ledger = InMemoryCreditLedger(
                 default_scope_id=config.default_policy_id,
+                now_fn=self._now_fn,
             )
-        self._now_fn: Callable[[], datetime] = (
-            now_fn if now_fn is not None else lambda: datetime.now(UTC)
-        )
+        if approval_repository is not None:
+            self._approval_repository: ApprovalRepository = approval_repository
+        elif config.postgres_dsn is not None:
+            self._approval_repository = PostgresApprovalRepository(
+                config.postgres_dsn.get_secret_value(),
+                default_scope_id=config.default_policy_id,
+            )
+        else:
+            self._approval_repository = InMemoryApprovalRepository(now_fn=self._now_fn)
         self._step_limiter = (
             step_limiter
             if step_limiter is not None
@@ -127,10 +152,9 @@ class GuardMCPServer:
         self._approval_gate = (
             approval_gate
             if approval_gate is not None
-            else StatelessApprovalGate(
-                secret=config.hmac_secret,
-                ttl_seconds=config.approval_ttl_seconds,
+            else ApprovalGate(
                 threshold_usd=config.approval_threshold_usd,
+                approval_ui_base_url=config.approval_ui_base_url,
             )
         )
         self._mcp_server = Server(
@@ -144,6 +168,15 @@ class GuardMCPServer:
             },
             on_list_tools=self._handle_list_tools,
             on_call_tool=self._handle_call_tool,
+        )
+        self._mcp_server.middleware.append(
+            RequestStateBoundary(
+                RequestStateSecurity(
+                    keys=[config.hmac_secret.get_secret_value()],
+                    ttl=float(config.approval_ttl_seconds),
+                ),
+                default_audience=config.server_name,
+            )
         )
 
     @property
@@ -162,9 +195,14 @@ class GuardMCPServer:
         return self._step_limiter
 
     @property
-    def approval_gate(self) -> StatelessApprovalGate:
-        """Return the stateless HMAC approval gate."""
+    def approval_gate(self) -> ApprovalGate:
+        """Return the URL-mode elicitation approval gate."""
         return self._approval_gate
+
+    @property
+    def approval_repository(self) -> ApprovalRepository:
+        """Return the out-of-band human approval repository."""
+        return self._approval_repository
 
     @property
     def facts_provider(self) -> FactsProvider:
@@ -380,6 +418,28 @@ class GuardMCPServer:
             incident.total_minutes,
             incident.downtime_minutes,
         )
+        args_payload = args.model_dump(exclude_none=True)
+        args_sha256 = ApprovalValidator.compute_arguments_digest(args_payload)
+
+        if request_state is not None:
+            return self._handle_retried_approval_request(
+                principal=principal,
+                args=args,
+                args_sha256=args_sha256,
+                account_id=account.account_id,
+                incident_id=incident.incident_id,
+                incident_verified=incident.verified,
+                outage_cause=incident.cause.value,
+                account_status=account.status.value,
+                service_tier=account.service_tier,
+                monthly_invoice_usd=invoice.amount_usd,
+                claim_age_days=claim_age_days,
+                observed_uptime_pct=observed_uptime_pct,
+                step_status=step_status,
+                now_utc=now_utc,
+                approval_id=request_state,
+            )
+
         if self._credit_ledger.is_settled(
             account.account_id,
             incident.incident_id,
@@ -412,60 +472,38 @@ class GuardMCPServer:
             context=eval_context,
             claimed_credit_usd=args.claimed_credit_usd,
         )
-        args_payload = args.model_dump(exclude_none=True)
 
         if self._approval_gate.requires_approval(decision):
-            if input_responses is None and request_state is None:
-                return self._approval_gate.build_input_required_result(
-                    trace_id=args.trace_id,
-                    tool_name=self.TOOL_EVALUATE_SLA_CREDIT,
-                    arguments=args_payload,
-                    decision=decision,
-                )
-
-            verified = self._approval_gate.verify_input_responses(
-                input_responses=input_responses,
-                request_state=request_state,
+            record = ApprovalRecord(
+                approval_id=str(uuid.uuid7()),
+                tenant_id=principal.tenant_id,
+                requester_subject=principal.subject,
+                requester_client_id=principal.client_id,
                 tool_name=self.TOOL_EVALUATE_SLA_CREDIT,
-                arguments=args_payload,
-                trace_id=args.trace_id,
-                expected_net_credit_usd=decision.net_credit_usd,
+                arguments_sha256=args_sha256,
+                account_id=account.account_id,
+                incident_id=incident.incident_id,
+                billing_period=args.billing_period,
+                policy_id=decision.policy_id,
+                policy_version=decision.policy_version,
+                net_credit_usd=decision.net_credit_usd,
+                status=ApprovalStatus.PENDING,
+                approver_subject=None,
+                reason=None,
+                created_at=now_utc,
+                expires_at=now_utc + timedelta(seconds=self._config.approval_ttl_seconds),
+                decided_at=None,
             )
-            if verified.approved:
-                return self._settle_and_build_allow_result(
-                    principal=principal,
-                    args=args,
-                    step_status=step_status,
-                    decision=decision,
-                    eval_context=eval_context,
-                    observed_uptime_pct=observed_uptime_pct,
-                    approval_id=verified.claims.nonce,
-                    approver_id=verified.approver_id,
-                    approval_verified=True,
-                    reason_override=verified.reason,
-                )
-
-            payload = self._build_decision_payload(
-                trace_id=args.trace_id,
-                step_status=step_status,
+            created = self._approval_repository.create(record)
+            return self._approval_gate.build_input_required_result(
+                approval_id=created.approval_id,
                 decision=decision,
-                observed_uptime_pct=observed_uptime_pct,
-                settlement=None,
-                outcome_override=PolicyDecisionOutcome.DENY,
-                reason_override=verified.reason,
-                approver_id=verified.approver_id,
-                approval_verified=True,
-            )
-            return types.CallToolResult(
-                content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
-                structured_content=payload,
-                is_error=False,
             )
 
-        if input_responses is not None or request_state is not None:
+        if input_responses is not None:
             raise ApprovalResponseInvalidError(
                 MCPGuardErrorCode.APPROVAL_RESPONSE_INVALID,
-                "Unexpected inputResponses or requestState for claim not requiring approval",
+                "Unexpected inputResponses for claim not requiring approval",
             )
 
         if decision.outcome == PolicyDecisionOutcome.ALLOW:
@@ -487,6 +525,226 @@ class GuardMCPServer:
             decision=decision,
             observed_uptime_pct=observed_uptime_pct,
             settlement=None,
+        )
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
+            structured_content=payload,
+            is_error=False,
+        )
+
+    def _handle_retried_approval_request(
+        self,
+        *,
+        principal: AuthenticatedPrincipal,
+        args: EvaluateSlaCreditArgs,
+        args_sha256: str,
+        account_id: str,
+        incident_id: str,
+        incident_verified: bool,
+        outage_cause: str,
+        account_status: str,
+        service_tier: str,
+        monthly_invoice_usd: Decimal,
+        claim_age_days: int,
+        observed_uptime_pct: Decimal | None,
+        step_status: StepBudgetStatus,
+        now_utc: datetime,
+        approval_id: str,
+    ) -> types.CallToolResult | types.InputRequiredResult:
+        record = self._approval_repository.get(approval_id)
+        if (
+            record is None
+            or record.tenant_id != principal.tenant_id
+            or record.requester_subject != principal.subject
+            or record.tool_name != self.TOOL_EVALUATE_SLA_CREDIT
+            or not hmac.compare_digest(record.arguments_sha256, args_sha256)
+            or record.account_id != account_id
+            or record.incident_id != incident_id
+            or record.billing_period != args.billing_period
+        ):
+            raise MCPError(
+                code=INVALID_PARAMS,
+                message="Invalid approval state",
+                data={"code": str(MCPGuardErrorCode.APPROVAL_INVALID)},
+            )
+
+        if record.status == ApprovalStatus.CONSUMED:
+            raise MCPError(
+                code=INVALID_PARAMS,
+                message="Approval has already been consumed",
+                data={"code": str(MCPGuardErrorCode.APPROVAL_CONSUMED)},
+            )
+
+        if record.status == ApprovalStatus.EXPIRED or (
+            record.status != ApprovalStatus.DECLINED and now_utc >= record.expires_at
+        ):
+            raise MCPError(
+                code=INVALID_PARAMS,
+                message="Approval has expired",
+                data={"code": str(MCPGuardErrorCode.APPROVAL_EXPIRED)},
+            )
+
+        if self._credit_ledger.is_settled(account_id, incident_id, args.billing_period):
+            return self._build_duplicate_claim_result(
+                trace_id=args.trace_id,
+                step_status=step_status,
+                observed_uptime_pct=observed_uptime_pct,
+            )
+
+        prior_credits_usd = self._credit_ledger.settled_total(account_id, args.billing_period)
+        eval_context: dict[str, object] = {
+            "incident_verified": incident_verified,
+            "outage_cause": outage_cause,
+            "account_status": account_status,
+            "claim_age_days": claim_age_days,
+            "service_tier": service_tier,
+            "monthly_invoice_usd": monthly_invoice_usd,
+            "observed_uptime_pct": observed_uptime_pct,
+            "prior_credits_applied_usd": prior_credits_usd,
+        }
+        decision = self._policy_store.evaluate_claim(
+            policy_id=self._config.default_policy_id,
+            context=eval_context,
+            claimed_credit_usd=args.claimed_credit_usd,
+        )
+
+        if (
+            not self._approval_gate.requires_approval(decision)
+            or record.policy_id != decision.policy_id
+            or record.policy_version != decision.policy_version
+            or record.net_credit_usd != decision.net_credit_usd
+        ):
+            raise MCPError(
+                code=INVALID_PARAMS,
+                message="Approval state does not match current policy decision",
+                data={"code": str(MCPGuardErrorCode.APPROVAL_INVALID)},
+            )
+
+        if record.status == ApprovalStatus.PENDING:
+            return self._approval_gate.build_input_required_result(
+                approval_id=record.approval_id,
+                decision=decision,
+            )
+
+        if record.status == ApprovalStatus.DECLINED:
+            decline_reason = record.reason or "Human approver declined SLA credit issuance."
+            payload = self._build_decision_payload(
+                trace_id=args.trace_id,
+                step_status=step_status,
+                decision=decision,
+                observed_uptime_pct=observed_uptime_pct,
+                settlement=None,
+                outcome_override=PolicyDecisionOutcome.DENY,
+                reason_override=decline_reason,
+                approver_id=record.approver_subject,
+                approval_verified=True,
+            )
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
+                structured_content=payload,
+                is_error=False,
+            )
+
+        return self._consume_and_settle_approved(
+            principal=principal,
+            args=args,
+            step_status=step_status,
+            decision=decision,
+            eval_context=eval_context,
+            observed_uptime_pct=observed_uptime_pct,
+            record=record,
+        )
+
+    def _consume_and_settle_approved(
+        self,
+        *,
+        principal: AuthenticatedPrincipal,
+        args: EvaluateSlaCreditArgs,
+        step_status: StepBudgetStatus,
+        decision: PolicyEvaluationDecision,
+        eval_context: Mapping[str, object],
+        observed_uptime_pct: Decimal | None,
+        record: ApprovalRecord,
+    ) -> types.CallToolResult:
+        approve_reason = record.reason or "Human approver authorized SLA credit issuance."
+        matched_rule_id, decision_code = self._resolve_audit_rule_and_code(decision)
+        prospective_payload = self._format_decision_dict(
+            trace_id=args.trace_id,
+            step_status=step_status,
+            decision=decision,
+            observed_uptime_pct=observed_uptime_pct,
+            executed=True,
+            outcome_override=PolicyDecisionOutcome.ALLOW,
+            reason_override=approve_reason,
+            approver_id=record.approver_subject,
+            approval_verified=True,
+        )
+        audit_entry = AuditLogEntry(
+            scope_id=decision.policy_id,
+            matched_rule_id=matched_rule_id,
+            decision_code=decision_code,
+            outcome=str(PolicyDecisionOutcome.ALLOW),
+            gross_credit_usd=decision.gross_credit_usd,
+            net_credit_usd=decision.net_credit_usd,
+            requires_human_approval=decision.requires_human_approval,
+            approval_verified=True,
+            approver_id=record.approver_subject,
+            evaluation_context=eval_context,
+            decision_payload=prospective_payload,
+        )
+        try:
+            consumed, settlement = self._approval_repository.consume_and_settle(
+                record.approval_id,
+                ledger=self._credit_ledger,
+                account_id=args.account_id,
+                incident_id=args.incident_id,
+                billing_period=args.billing_period,
+                net_credit_usd=decision.net_credit_usd,
+                trace_id=args.trace_id,
+                principal_subject=principal.subject,
+                audit_entry=audit_entry,
+            )
+        except ApprovalConflictError as exc:
+            if exc.current_status == ApprovalStatus.CONSUMED:
+                raise MCPError(
+                    code=INVALID_PARAMS,
+                    message="Approval has already been consumed",
+                    data={"code": str(MCPGuardErrorCode.APPROVAL_CONSUMED)},
+                ) from exc
+            if exc.current_status == ApprovalStatus.EXPIRED:
+                raise MCPError(
+                    code=INVALID_PARAMS,
+                    message="Approval has expired",
+                    data={"code": str(MCPGuardErrorCode.APPROVAL_EXPIRED)},
+                ) from exc
+            raise MCPError(
+                code=INVALID_PARAMS,
+                message="Approval state is not eligible for execution",
+                data={"code": str(MCPGuardErrorCode.APPROVAL_INVALID)},
+            ) from exc
+        except DuplicateSettlementError:
+            return self._build_duplicate_claim_result(
+                trace_id=args.trace_id,
+                step_status=step_status,
+                observed_uptime_pct=observed_uptime_pct,
+            )
+
+        if not isinstance(settlement, SettlementResult) or not settlement.settlement_id:
+            raise CreditLedgerError(
+                EngineErrorCode.LEDGER_SETTLEMENT_ERROR,
+                "CreditLedger.settle did not return a valid SettlementResult",
+            )
+
+        payload = self._build_decision_payload(
+            trace_id=args.trace_id,
+            step_status=step_status,
+            decision=decision,
+            observed_uptime_pct=observed_uptime_pct,
+            settlement=settlement,
+            outcome_override=PolicyDecisionOutcome.ALLOW,
+            reason_override=approve_reason,
+            approver_id=consumed.approver_subject,
+            approval_verified=True,
         )
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
@@ -798,9 +1056,10 @@ def create_app(
     policy_store: PolicyStore | None = None,
     facts_provider: FactsProvider | None = None,
     credit_ledger: CreditLedger | None = None,
+    approval_repository: ApprovalRepository | None = None,
     now_fn: Callable[[], datetime] | None = None,
     step_limiter: StepLimiter | None = None,
-    approval_gate: StatelessApprovalGate | None = None,
+    approval_gate: ApprovalGate | None = None,
     verifier: GroundedNumericVerifier | None = None,
 ) -> FastAPI:
     """Create the stateless MCP 2026-07-28 FastAPI Streamable HTTP application."""
@@ -813,6 +1072,7 @@ def create_app(
         policy_store=policy_store,
         facts_provider=facts_provider,
         credit_ledger=credit_ledger,
+        approval_repository=approval_repository,
         now_fn=now_fn,
         step_limiter=step_limiter,
         approval_gate=approval_gate,
@@ -859,6 +1119,83 @@ def create_app(
             "status": "ok",
             "protocol_version": resolved_config.SUPPORTED_PROTOCOL_VERSION,
         }
+
+    @app.post("/approvals/{approval_id}/decision")
+    async def decide_approval(approval_id: str, request: Request) -> JSONResponse:
+        auth_header = request.headers.get("authorization")
+        token: str | None = None
+        if auth_header is not None:
+            parts = auth_header.split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+                token = parts[1].strip()
+
+        access_token = await resolved_verifier.verify_token(token) if token is not None else None
+        approver_subject = access_token.subject if access_token is not None else None
+        approver_tenant_id = (
+            (access_token.claims or {}).get("tenant_id") if access_token is not None else None
+        )
+        if (
+            access_token is None
+            or not isinstance(approver_subject, str)
+            or not approver_subject.strip()
+            or not isinstance(approver_tenant_id, str)
+            or not approver_tenant_id.strip()
+        ):
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Authentication required"},
+                headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+            )
+
+        if resolved_config.approver_scope not in access_token.scopes:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Insufficient scope for approval decision"},
+            )
+
+        body_bytes = await request.body()
+        try:
+            decoded_body = json.loads(body_bytes.decode("utf-8"))
+            decision_req = ApprovalDecisionRequest.model_validate(decoded_body)
+        except UnicodeDecodeError, json.JSONDecodeError, ValidationError:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "Invalid approval decision payload"},
+            )
+
+        record = guard.approval_repository.get(approval_id)
+        if record is None:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": "Approval not found"},
+            )
+
+        if record.tenant_id != approver_tenant_id or record.requester_subject == approver_subject:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Forbidden approval decision"},
+            )
+
+        try:
+            updated = guard.approval_repository.decide(
+                record.approval_id,
+                approver_subject=approver_subject,
+                approved=decision_req.approved,
+                reason=decision_req.reason,
+            )
+        except ApprovalConflictError:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": "Approval is no longer pending"},
+            )
+
+        return JSONResponse(
+            status_code=200,
+            content={
+                "approval_id": updated.approval_id,
+                "status": str(updated.status),
+            },
+        )
 
     app.mount("/", mcp_http_app)
     app.add_middleware(ProtocolFirewallMiddleware, config=resolved_config)

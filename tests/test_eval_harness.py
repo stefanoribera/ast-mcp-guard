@@ -401,6 +401,7 @@ def test_container_and_env_example_purity() -> None:
     assert "01_policy_schema.sql" in compose
     assert "02_facts_schema.sql" in compose
     assert "03_ledger_schema.sql" in compose
+    assert "04_approvals_schema.sql" in compose
     assert "cap_drop:" in compose
     assert "- ALL" in compose
     assert 'user: "10001:10001"' in compose
@@ -408,6 +409,7 @@ def test_container_and_env_example_purity() -> None:
     assert "condition: service_healthy" in compose
     assert "AST_MCP_GUARD_OAUTH_ISSUER" in compose
     assert "AST_MCP_GUARD_RESOURCE_URL" in compose
+    assert "AST_MCP_GUARD_APPROVAL_UI_BASE_URL" in compose
     assert "AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM" in compose
     assert "AST_MCP_GUARD_FACTS_PATH" in compose
 
@@ -417,6 +419,7 @@ def test_container_and_env_example_purity() -> None:
     assert "AST_MCP_GUARD_POSTGRES_DSN=postgresql://ast_guard_app:" in env_example
     assert "AST_MCP_GUARD_OAUTH_ISSUER=" in env_example
     assert "AST_MCP_GUARD_RESOURCE_URL=" in env_example
+    assert "AST_MCP_GUARD_APPROVAL_UI_BASE_URL=" in env_example
     assert "AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM=" in env_example
     assert "AST_MCP_GUARD_FACTS_PATH=" in env_example
     assert "replace-with-" in env_example

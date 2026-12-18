@@ -5,6 +5,7 @@ from ast_mcp_guard.engine.ast_interpreter import ASTInterpreter as ASTInterprete
 from ast_mcp_guard.engine.ast_interpreter import ASTNodeType as ASTNodeType
 from ast_mcp_guard.engine.ast_interpreter import BoolOperator as BoolOperator
 from ast_mcp_guard.engine.ast_interpreter import CompareOperator as CompareOperator
+from ast_mcp_guard.engine.errors import ApprovalRepositoryError as ApprovalRepositoryError
 from ast_mcp_guard.engine.errors import (
     ASTContextResolutionError as ASTContextResolutionError,
 )

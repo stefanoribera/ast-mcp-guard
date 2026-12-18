@@ -11,6 +11,7 @@ services:
       - ./db/01_policy_schema.sql:/docker-entrypoint-initdb.d/01_policy_schema.sql:ro
       - ./db/02_facts_schema.sql:/docker-entrypoint-initdb.d/02_facts_schema.sql:ro
       - ./db/03_ledger_schema.sql:/docker-entrypoint-initdb.d/03_ledger_schema.sql:ro
+      - ./db/04_approvals_schema.sql:/docker-entrypoint-initdb.d/04_approvals_schema.sql:ro
       - pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
@@ -38,6 +39,7 @@ services:
       AST_MCP_GUARD_HMAC_SECRET: ${AST_MCP_GUARD_HMAC_SECRET:?set AST_MCP_GUARD_HMAC_SECRET}
       AST_MCP_GUARD_OAUTH_ISSUER: ${AST_MCP_GUARD_OAUTH_ISSUER:?set AST_MCP_GUARD_OAUTH_ISSUER}
       AST_MCP_GUARD_RESOURCE_URL: ${AST_MCP_GUARD_RESOURCE_URL:-http://localhost:8000/mcp}
+      AST_MCP_GUARD_APPROVAL_UI_BASE_URL: ${AST_MCP_GUARD_APPROVAL_UI_BASE_URL:-http://localhost:8000}
       AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM: ${AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM:?set AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM}
       AST_MCP_GUARD_OAUTH_ALGORITHMS: ${AST_MCP_GUARD_OAUTH_ALGORITHMS:-EdDSA}
       AST_MCP_GUARD_REQUIRED_SCOPES: ${AST_MCP_GUARD_REQUIRED_SCOPES:-sla:evaluate}

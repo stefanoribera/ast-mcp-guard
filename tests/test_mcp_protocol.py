@@ -7,7 +7,6 @@ import json
 import secrets
 import time
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 from functools import cache
 from pathlib import Path
 
@@ -30,14 +29,12 @@ from pydantic import SecretStr
 
 from ast_mcp_guard.facts import JsonFixtureFactsProvider
 from ast_mcp_guard.mcp import (
-    ApprovalHandleExpiredError,
-    ApprovalHandleInvalidError,
+    ApprovalGate,
     JWTAccessTokenVerifier,
     MCPConfigError,
     MCPConfigMissingSecretError,
     MCPGuardErrorCode,
     MCPServerConfig,
-    StatelessApprovalGate,
     StepBudgetExceededError,
     StepLimiter,
     create_app,
@@ -355,9 +352,6 @@ def test_config_fail_fast_secret_and_env_loading() -> None:
     assert isinstance(missing_exc.value, KeyError)
     assert missing_exc.value.code == MCPGuardErrorCode.CONFIG_MISSING_ENV
 
-    with pytest.raises(MCPConfigMissingSecretError):
-        StatelessApprovalGate.from_env({})
-
     with pytest.raises(MCPConfigError) as missing_oauth_exc:
         MCPServerConfig.from_env({"AST_MCP_GUARD_HMAC_SECRET": secrets.token_hex(32)})
     assert missing_oauth_exc.value.code == MCPGuardErrorCode.CONFIG_MISSING_ENV
@@ -419,12 +413,21 @@ def test_config_fail_fast_secret_and_env_loading() -> None:
     assert cfg.oauth_algorithms == ("EdDSA", "ES256")
     assert cfg.require_origin is True
     assert cfg.allowed_hosts == ("127.0.0.1:*", "localhost:*")
+    assert cfg.approval_ui_base_url == "http://localhost:8000"
+
+    ui_cfg = MCPServerConfig.from_env(
+        {
+            **base_env,
+            "AST_MCP_GUARD_APPROVAL_UI_BASE_URL": "https://approvals.example.test/",
+        }
+    )
+    assert ui_cfg.approval_ui_base_url == "https://approvals.example.test"
+
+    with pytest.raises(MCPConfigError):
+        MCPServerConfig.from_env({**base_env, "AST_MCP_GUARD_APPROVAL_UI_BASE_URL": "ftp://bad"})
 
     with pytest.raises(MCPConfigError):
         MCPServerConfig.from_env({**base_env, "AST_MCP_GUARD_FACTS_PATH": "   "})
-
-    gate_from_env = StatelessApprovalGate.from_env({"AST_MCP_GUARD_HMAC_SECRET": valid_secret})
-    assert gate_from_env.threshold_usd == Decimal("500.00")
 
 
 def test_oauth_config_validation_and_key_constraints() -> None:
@@ -1097,106 +1100,23 @@ def test_step_budget_exhaustion_per_trace_id() -> None:
         limiter.record_step("t3")
 
 
-def test_hmac_approval_handle_tamper_expiry_and_binding() -> None:
-    """Verify tampered, expired, future-iat, and cross-request replayed handles fail closed."""
-    now = [1_700_000_000.0]
-    gate = StatelessApprovalGate(
-        secret=secrets.token_hex(32),
-        ttl_seconds=60,
-        threshold_usd=Decimal("500.00"),
-        time_fn=lambda: now[0],
-    )
-    args = _base_claim_args(
-        trace_id="trace-hmac-01",
-        account_id="acct_PROTO0004",
-        incident_id="inc_PROTO0006",
-    )
-    handle = gate.mint_handle(
-        trace_id="trace-hmac-01",
-        tool_name="evaluate_sla_credit",
-        arguments=args,
-        policy_id="finops_sla_v1",
-        net_credit_usd=Decimal("1000.00"),
-    )
-
-    claims = gate.verify_handle(
-        handle,
-        expected_tool_name="evaluate_sla_credit",
-        expected_arguments=args,
-        expected_trace_id="trace-hmac-01",
-        expected_net_credit_usd=Decimal("1000.00"),
-    )
-    assert claims.net_credit_usd == Decimal("1000.00")
-
-    prefix, payload_b64, sig_b64 = handle.split(".")
-    tampered_sig = f"{prefix}.{payload_b64}.{'A' * len(sig_b64)}"
-    with pytest.raises(ApprovalHandleInvalidError):
-        gate.verify_handle(
-            tampered_sig,
-            expected_tool_name="evaluate_sla_credit",
-            expected_arguments=args,
-            expected_trace_id="trace-hmac-01",
-            expected_net_credit_usd=Decimal("1000.00"),
-        )
-
-    tampered_payload_bytes = json.dumps({"v": 1, "net_credit_usd": "10.00"}).encode("utf-8")
-    tampered_payload_b64 = (
-        base64.urlsafe_b64encode(tampered_payload_bytes).decode("ascii").rstrip("=")
-    )
-    with pytest.raises(ApprovalHandleInvalidError):
-        gate.verify_handle(
-            f"{prefix}.{tampered_payload_b64}.{sig_b64}",
-            expected_tool_name="evaluate_sla_credit",
-            expected_arguments=args,
-            expected_trace_id="trace-hmac-01",
-            expected_net_credit_usd=Decimal("1000.00"),
-        )
-
-    modified_args = {**args, "account_id": "acct_PROTO9999"}
-    with pytest.raises(ApprovalHandleInvalidError):
-        gate.verify_handle(
-            handle,
-            expected_tool_name="evaluate_sla_credit",
-            expected_arguments=modified_args,
-            expected_trace_id="trace-hmac-01",
-            expected_net_credit_usd=Decimal("1000.00"),
-        )
-
-    with pytest.raises(ApprovalHandleInvalidError):
-        gate.verify_handle(
-            handle,
-            expected_tool_name="evaluate_sla_credit",
-            expected_arguments=args,
-            expected_trace_id="trace-other",
-            expected_net_credit_usd=Decimal("1000.00"),
-        )
-
-    now[0] = 1_700_000_060.0
-    with pytest.raises(ApprovalHandleExpiredError) as exp_exc:
-        gate.verify_handle(
-            handle,
-            expected_tool_name="evaluate_sla_credit",
-            expected_arguments=args,
-            expected_trace_id="trace-hmac-01",
-            expected_net_credit_usd=Decimal("1000.00"),
-        )
-    assert exp_exc.value.code == MCPGuardErrorCode.APPROVAL_HANDLE_EXPIRED
-
-
-def test_full_mrtr_approval_round_trip_and_decline_via_http() -> None:
-    """Verify SEP-2322/2567 input_required round-trip for > 500 USD SLA credit refunds."""
-    now = [1_700_000_000.0]
+def test_request_state_boundary_tamper_expiry_and_binding() -> None:
+    """Verify RequestStateBoundary rejects tampered, cross-principal, arg-mutated, expired."""
+    now = [datetime(2026, 12, 18, 12, 0, 0, tzinfo=UTC)]
     cfg = _make_config(approval_ttl_seconds=120)
-    gate = StatelessApprovalGate(
-        secret=cfg.hmac_secret,
-        ttl_seconds=cfg.approval_ttl_seconds,
-        threshold_usd=cfg.approval_threshold_usd,
-        time_fn=lambda: now[0],
+    app = create_app(
+        cfg,
+        facts_provider=_make_facts_provider(),
+        now_fn=lambda: now[0],
     )
-    app = create_app(cfg, approval_gate=gate, facts_provider=_make_facts_provider())
-
-    high_value_args = _base_claim_args(
-        trace_id="trace-mrtr-001",
+    requester_token = _mint_token(subject="agent-bound-1", client_id="client-bound-1")
+    other_agent_token = _mint_token(subject="agent-bound-2", client_id="client-bound-2")
+    approver_token = _mint_token(
+        subject="finops-approver-bound",
+        scopes=("sla:evaluate", "sla:approve"),
+    )
+    claim_args = _base_claim_args(
+        trace_id="trace-boundary-01",
         account_id="acct_PROTO0004",
         incident_id="inc_PROTO0006",
     )
@@ -1204,63 +1124,245 @@ def test_full_mrtr_approval_round_trip_and_decline_via_http() -> None:
     with _client(app) as client:
         round1 = client.post(
             "/mcp",
-            headers=_mcp_headers(method="tools/call", name="evaluate_sla_credit"),
+            headers=_mcp_headers(
+                method="tools/call",
+                name="evaluate_sla_credit",
+                bearer=requester_token,
+            ),
             json=_tools_call_body(
                 req_id=1,
                 name="evaluate_sla_credit",
-                arguments=high_value_args,
+                arguments=claim_args,
             ),
         )
         assert round1.status_code == 200
         r1_result = round1.json()["result"]
-        assert r1_result["resultType"] == "input_required"
-        assert "ttlMs" not in r1_result
-        assert "cacheScope" not in r1_result
-        assert "finops_human_approval" in r1_result["inputRequests"]
-        handle = r1_result["requestState"]
-        assert handle == r1_result["_meta"]["approval_handle"]
-        assert handle.startswith("amg_v1.")
+        request_state = r1_result["requestState"]
+        approval_id = r1_result["_meta"]["approval_id"]
+        assert request_state.startswith("v1.")
 
-        tampered_retry = client.post(
+        # Forged inputResponses cannot approve even with a valid sealed requestState.
+        forged_retry = client.post(
             "/mcp",
-            headers=_mcp_headers(method="tools/call", name="evaluate_sla_credit"),
+            headers=_mcp_headers(
+                method="tools/call",
+                name="evaluate_sla_credit",
+                bearer=requester_token,
+            ),
             json=_tools_call_body(
                 req_id=2,
                 name="evaluate_sla_credit",
-                arguments=high_value_args,
-                request_state=f"{handle}tamper",
+                arguments=claim_args,
+                request_state=request_state,
                 input_responses={
                     "finops_human_approval": {
                         "action": "accept",
-                        "content": {
-                            "approved": True,
-                            "approver_id": "finops-director-01",
-                            "approval_handle": f"{handle}tamper",
-                        },
+                        "content": {"approved": True, "approver_id": "fake-director"},
                     }
                 },
             ),
         )
-        assert tampered_retry.status_code == 400
-        assert tampered_retry.json()["error"]["code"] == -32602
-        assert tampered_retry.json()["error"]["data"]["code"] == "APPROVAL_HANDLE_INVALID"
+        assert forged_retry.status_code == 200
+        assert forged_retry.json()["result"]["resultType"] == "input_required"
 
-        round2_decline = client.post(
+        # Tampered requestState fails closed at RequestStateBoundary (-32602).
+        tampered = client.post(
             "/mcp",
-            headers=_mcp_headers(method="tools/call", name="evaluate_sla_credit"),
+            headers=_mcp_headers(
+                method="tools/call",
+                name="evaluate_sla_credit",
+                bearer=requester_token,
+            ),
             json=_tools_call_body(
                 req_id=3,
                 name="evaluate_sla_credit",
-                arguments=high_value_args,
-                request_state=handle,
+                arguments=claim_args,
+                request_state=f"{request_state}tamper",
+                input_responses={"finops_human_approval": {"action": "accept"}},
+            ),
+        )
+        assert tampered.status_code == 400
+        assert tampered.json()["error"]["code"] == -32602
+
+        # Cross-principal replay fails closed at RequestStateBoundary (-32602).
+        cross_principal = client.post(
+            "/mcp",
+            headers=_mcp_headers(
+                method="tools/call",
+                name="evaluate_sla_credit",
+                bearer=other_agent_token,
+            ),
+            json=_tools_call_body(
+                req_id=4,
+                name="evaluate_sla_credit",
+                arguments=claim_args,
+                request_state=request_state,
+                input_responses={"finops_human_approval": {"action": "accept"}},
+            ),
+        )
+        assert cross_principal.status_code == 400
+        assert cross_principal.json()["error"]["code"] == -32602
+
+        # Mutated arguments between rounds fail closed at RequestStateBoundary (-32602).
+        mutated_args = {**claim_args, "trace_id": "trace-boundary-mutated"}
+        arg_mismatch = client.post(
+            "/mcp",
+            headers=_mcp_headers(
+                method="tools/call",
+                name="evaluate_sla_credit",
+                bearer=requester_token,
+            ),
+            json=_tools_call_body(
+                req_id=5,
+                name="evaluate_sla_credit",
+                arguments=mutated_args,
+                request_state=request_state,
+                input_responses={"finops_human_approval": {"action": "accept"}},
+            ),
+        )
+        assert arg_mismatch.status_code == 400
+        assert arg_mismatch.json()["error"]["code"] == -32602
+
+        # Advance logical clock past TTL: out-of-band decision returns 409 and retry fails closed.
+        now[0] = now[0] + timedelta(seconds=121)
+        late_decide = client.post(
+            f"/approvals/{approval_id}/decision",
+            headers={
+                "Authorization": f"Bearer {approver_token}",
+                "Content-Type": "application/json",
+            },
+            json={"approved": True},
+        )
+        assert late_decide.status_code == 409
+
+        expired_retry = client.post(
+            "/mcp",
+            headers=_mcp_headers(
+                method="tools/call",
+                name="evaluate_sla_credit",
+                bearer=requester_token,
+            ),
+            json=_tools_call_body(
+                req_id=6,
+                name="evaluate_sla_credit",
+                arguments=claim_args,
+                request_state=request_state,
+                input_responses={"finops_human_approval": {"action": "accept"}},
+            ),
+        )
+        assert expired_retry.status_code == 400
+        assert expired_retry.json()["error"]["code"] == -32602
+        assert expired_retry.json()["error"]["data"]["code"] == "APPROVAL_EXPIRED"
+
+
+def test_full_mrtr_approval_round_trip_and_decline_via_http() -> None:
+    """Verify SEP-2322/2567 URL-mode elicitation and out-of-band approval/decline/replay."""
+    now = [datetime(2026, 12, 18, 12, 0, 0, tzinfo=UTC)]
+    cfg = _make_config(approval_ttl_seconds=120)
+    gate = ApprovalGate(
+        threshold_usd=cfg.approval_threshold_usd,
+        approval_ui_base_url=cfg.approval_ui_base_url,
+    )
+    app = create_app(
+        cfg,
+        approval_gate=gate,
+        facts_provider=_make_facts_provider(),
+        now_fn=lambda: now[0],
+    )
+    requester_token = _mint_token(subject="agent-mrtr-1", client_id="client-mrtr-1")
+    approver_token = _mint_token(
+        subject="finops-director-01",
+        scopes=("sla:evaluate", "sla:approve"),
+    )
+
+    decline_args = _base_claim_args(
+        trace_id="trace-mrtr-decline",
+        account_id="acct_PROTO0004",
+        incident_id="inc_PROTO0006",
+    )
+    approve_args = _base_claim_args(
+        trace_id="trace-mrtr-approve",
+        account_id="acct_PROTO0005",
+        incident_id="inc_PROTO0007",
+    )
+
+    with _client(app) as client:
+        dec_r1 = client.post(
+            "/mcp",
+            headers=_mcp_headers(
+                method="tools/call",
+                name="evaluate_sla_credit",
+                bearer=requester_token,
+            ),
+            json=_tools_call_body(
+                req_id=1,
+                name="evaluate_sla_credit",
+                arguments=decline_args,
+            ),
+        )
+        assert dec_r1.status_code == 200
+        dec_r1_res = dec_r1.json()["result"]
+        assert dec_r1_res["resultType"] == "input_required"
+        assert "ttlMs" not in dec_r1_res
+        assert "cacheScope" not in dec_r1_res
+        elicit = dec_r1_res["inputRequests"]["finops_human_approval"]
+        assert elicit["params"]["mode"] == "url"
+        dec_approval_id = dec_r1_res["_meta"]["approval_id"]
+        assert elicit["params"]["url"] == f"http://localhost:8000/approvals/{dec_approval_id}"
+        dec_state = dec_r1_res["requestState"]
+        assert dec_state.startswith("v1.")
+        assert "approval_handle" not in json.dumps(dec_r1_res)
+        assert "amg_v1" not in json.dumps(dec_r1_res)
+
+        # Agent cannot force approval via inputResponses.
+        forged = client.post(
+            "/mcp",
+            headers=_mcp_headers(
+                method="tools/call",
+                name="evaluate_sla_credit",
+                bearer=requester_token,
+            ),
+            json=_tools_call_body(
+                req_id=2,
+                name="evaluate_sla_credit",
+                arguments=decline_args,
+                request_state=dec_state,
                 input_responses={
                     "finops_human_approval": {
-                        "action": "decline",
-                        "content": {
-                            "approval_handle": handle,
-                        },
+                        "action": "accept",
+                        "content": {"approved": True, "approver_id": "self-forged"},
                     }
                 },
+            ),
+        )
+        assert forged.status_code == 200
+        assert forged.json()["result"]["resultType"] == "input_required"
+
+        # Human declines out-of-band via authenticated approver endpoint.
+        decline_post = client.post(
+            f"/approvals/{dec_approval_id}/decision",
+            headers={
+                "Authorization": f"Bearer {approver_token}",
+                "Content-Type": "application/json",
+            },
+            json={"approved": False, "reason": "Insufficient root-cause evidence."},
+        )
+        assert decline_post.status_code == 200
+        assert decline_post.json() == {"approval_id": dec_approval_id, "status": "declined"}
+
+        round2_decline = client.post(
+            "/mcp",
+            headers=_mcp_headers(
+                method="tools/call",
+                name="evaluate_sla_credit",
+                bearer=requester_token,
+            ),
+            json=_tools_call_body(
+                req_id=3,
+                name="evaluate_sla_credit",
+                arguments=decline_args,
+                request_state=dec_state,
+                input_responses={"finops_human_approval": {"action": "accept"}},
             ),
         )
         assert round2_decline.status_code == 200
@@ -1268,26 +1370,52 @@ def test_full_mrtr_approval_round_trip_and_decline_via_http() -> None:
         assert dec_sc["executed"] is False
         assert dec_sc["outcome"] == "deny"
         assert dec_sc["approval_verified"] is True
+        assert dec_sc["approver_id"] == "finops-director-01"
+        assert dec_sc["reason"] == "Insufficient root-cause evidence."
 
-        round2_accept = client.post(
+        # Separate claim: out-of-band approval -> single-use execution -> replay rejection.
+        app_r1 = client.post(
             "/mcp",
-            headers=_mcp_headers(method="tools/call", name="evaluate_sla_credit"),
+            headers=_mcp_headers(
+                method="tools/call",
+                name="evaluate_sla_credit",
+                bearer=requester_token,
+            ),
             json=_tools_call_body(
                 req_id=4,
                 name="evaluate_sla_credit",
-                arguments=high_value_args,
-                request_state=handle,
-                input_responses={
-                    "finops_human_approval": {
-                        "action": "accept",
-                        "content": {
-                            "approved": True,
-                            "approver_id": "finops-director-01",
-                            "approval_handle": handle,
-                            "reason": "Verified multi-zone outage credit.",
-                        },
-                    }
-                },
+                arguments=approve_args,
+            ),
+        )
+        assert app_r1.status_code == 200
+        app_r1_res = app_r1.json()["result"]
+        app_state = app_r1_res["requestState"]
+        app_approval_id = app_r1_res["_meta"]["approval_id"]
+
+        approve_post = client.post(
+            f"/approvals/{app_approval_id}/decision",
+            headers={
+                "Authorization": f"Bearer {approver_token}",
+                "Content-Type": "application/json",
+            },
+            json={"approved": True, "reason": "Verified multi-zone outage credit."},
+        )
+        assert approve_post.status_code == 200
+        assert approve_post.json() == {"approval_id": app_approval_id, "status": "approved"}
+
+        round2_accept = client.post(
+            "/mcp",
+            headers=_mcp_headers(
+                method="tools/call",
+                name="evaluate_sla_credit",
+                bearer=requester_token,
+            ),
+            json=_tools_call_body(
+                req_id=5,
+                name="evaluate_sla_credit",
+                arguments=approve_args,
+                request_state=app_state,
+                input_responses={"finops_human_approval": {"action": "accept"}},
             ),
         )
         assert round2_accept.status_code == 200
@@ -1300,74 +1428,26 @@ def test_full_mrtr_approval_round_trip_and_decline_via_http() -> None:
         assert sc["net_credit_usd"] == "1000.00"
         assert sc["approval_verified"] is True
         assert sc["approver_id"] == "finops-director-01"
+        assert sc["reason"] == "Verified multi-zone outage credit."
 
         replay_accept = client.post(
             "/mcp",
-            headers=_mcp_headers(method="tools/call", name="evaluate_sla_credit"),
-            json=_tools_call_body(
-                req_id=5,
+            headers=_mcp_headers(
+                method="tools/call",
                 name="evaluate_sla_credit",
-                arguments=high_value_args,
-                request_state=handle,
-                input_responses={
-                    "finops_human_approval": {
-                        "action": "accept",
-                        "content": {
-                            "approved": True,
-                            "approver_id": "finops-director-01",
-                            "approval_handle": handle,
-                        },
-                    }
-                },
+                bearer=requester_token,
+            ),
+            json=_tools_call_body(
+                req_id=6,
+                name="evaluate_sla_credit",
+                arguments=approve_args,
+                request_state=app_state,
+                input_responses={"finops_human_approval": {"action": "accept"}},
             ),
         )
-        assert replay_accept.status_code == 200
-        replay_sc = replay_accept.json()["result"]["structuredContent"]
-        assert replay_sc["executed"] is False
-        assert replay_sc["outcome"] == "deny"
-        assert replay_sc["matched_rule_id"] == "duplicate_claim"
-
-        expiry_args = _base_claim_args(
-            trace_id="trace-mrtr-002",
-            account_id="acct_PROTO0005",
-            incident_id="inc_PROTO0007",
-        )
-        exp_round1 = client.post(
-            "/mcp",
-            headers=_mcp_headers(method="tools/call", name="evaluate_sla_credit"),
-            json=_tools_call_body(
-                req_id=1,
-                name="evaluate_sla_credit",
-                arguments=expiry_args,
-            ),
-        )
-        assert exp_round1.status_code == 200
-        exp_handle = exp_round1.json()["result"]["requestState"]
-
-        now[0] += 121.0
-        expired_retry = client.post(
-            "/mcp",
-            headers=_mcp_headers(method="tools/call", name="evaluate_sla_credit"),
-            json=_tools_call_body(
-                req_id=2,
-                name="evaluate_sla_credit",
-                arguments=expiry_args,
-                request_state=exp_handle,
-                input_responses={
-                    "finops_human_approval": {
-                        "action": "accept",
-                        "content": {
-                            "approved": True,
-                            "approver_id": "finops-director-01",
-                            "approval_handle": exp_handle,
-                        },
-                    }
-                },
-            ),
-        )
-        assert expired_retry.status_code == 400
-        assert expired_retry.json()["error"]["code"] == -32602
-        assert expired_retry.json()["error"]["data"]["code"] == "APPROVAL_HANDLE_EXPIRED"
+        assert replay_accept.status_code == 400
+        assert replay_accept.json()["error"]["code"] == -32602
+        assert replay_accept.json()["error"]["data"]["code"] == "APPROVAL_CONSUMED"
 
 
 def test_zero_column_zero_executable_state_across_src() -> None:

@@ -56,6 +56,11 @@ BEGIN
     IF to_regclass('public.sla_credit_ledger') IS NOT NULL THEN
         GRANT SELECT, INSERT ON sla_credit_ledger TO ast_guard_app;
     END IF;
+
+    IF to_regclass('public.approvals') IS NOT NULL THEN
+        GRANT SELECT, INSERT, UPDATE (status, approver_subject, reason, decided_at)
+            ON approvals TO ast_guard_app;
+    END IF;
 END
 $$;
 

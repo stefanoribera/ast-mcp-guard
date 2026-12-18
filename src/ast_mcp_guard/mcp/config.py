@@ -21,6 +21,7 @@ from pydantic import (
     SecretStr,
     ValidationError,
     field_validator,
+    model_validator,
 )
 
 from ast_mcp_guard.engine.errors import NumericVerificationError
@@ -38,8 +39,9 @@ class MCPGuardErrorCode(StrEnum):
     SESSION_HEADER_FORBIDDEN = "SESSION_HEADER_FORBIDDEN"
     STEP_BUDGET_EXCEEDED = "STEP_BUDGET_EXCEEDED"
     INVALID_TRACE_ID = "INVALID_TRACE_ID"
-    APPROVAL_HANDLE_INVALID = "APPROVAL_HANDLE_INVALID"
-    APPROVAL_HANDLE_EXPIRED = "APPROVAL_HANDLE_EXPIRED"
+    APPROVAL_INVALID = "APPROVAL_INVALID"
+    APPROVAL_CONSUMED = "APPROVAL_CONSUMED"
+    APPROVAL_EXPIRED = "APPROVAL_EXPIRED"
     APPROVAL_RESPONSE_INVALID = "APPROVAL_RESPONSE_INVALID"
     ARGUMENTS_INVALID = "ARGUMENTS_INVALID"
     FACTS_NOT_FOUND = "FACTS_NOT_FOUND"
@@ -86,6 +88,7 @@ class MCPServerConfig(BaseModel):
     ENV_TOOLS_LIST_CACHE_SCOPE: ClassVar[str] = "AST_MCP_GUARD_TOOLS_LIST_CACHE_SCOPE"
     ENV_OAUTH_ISSUER: ClassVar[str] = "AST_MCP_GUARD_OAUTH_ISSUER"
     ENV_RESOURCE_URL: ClassVar[str] = "AST_MCP_GUARD_RESOURCE_URL"
+    ENV_APPROVAL_UI_BASE_URL: ClassVar[str] = "AST_MCP_GUARD_APPROVAL_UI_BASE_URL"
     ENV_OAUTH_PUBLIC_KEY_PEM: ClassVar[str] = "AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM"
     ENV_OAUTH_ALGORITHMS: ClassVar[str] = "AST_MCP_GUARD_OAUTH_ALGORITHMS"
     ENV_REQUIRED_SCOPES: ClassVar[str] = "AST_MCP_GUARD_REQUIRED_SCOPES"
@@ -121,6 +124,7 @@ class MCPServerConfig(BaseModel):
     hmac_secret: SecretStr
     oauth_issuer: str
     resource_server_url: str
+    approval_ui_base_url: str
     oauth_public_key_pem: str
     oauth_algorithms: tuple[str, ...] = DEFAULT_OAUTH_ALGORITHMS
     required_scopes: tuple[str, ...] = DEFAULT_REQUIRED_SCOPES
@@ -206,6 +210,22 @@ class MCPServerConfig(BaseModel):
             )
         return stripped
 
+    @model_validator(mode="before")
+    @classmethod
+    def _default_approval_ui_base_url(cls, data: object) -> object:
+        if not isinstance(data, Mapping) or "approval_ui_base_url" in data:
+            return data
+        resource_raw = data.get("resource_server_url")
+        if not isinstance(resource_raw, str):
+            return data
+        parsed = urlsplit(resource_raw.strip())
+        if parsed.scheme and parsed.netloc:
+            return {
+                **data,
+                "approval_ui_base_url": f"{parsed.scheme.lower()}://{parsed.netloc}",
+            }
+        return data
+
     @field_validator("resource_server_url")
     @classmethod
     def _validate_resource_server_url(cls, value: str) -> str:
@@ -216,6 +236,17 @@ class MCPServerConfig(BaseModel):
                 "resource_server_url must be an absolute http(s) URL ending in /mcp",
             )
         return stripped
+
+    @field_validator("approval_ui_base_url")
+    @classmethod
+    def _validate_approval_ui_base_url(cls, value: str) -> str:
+        stripped, scheme, _hostname = cls._validate_http_url(value, "approval_ui_base_url")
+        if scheme not in ("http", "https"):
+            raise MCPConfigError(
+                MCPGuardErrorCode.CONFIG_INVALID_VALUE,
+                "approval_ui_base_url must be an absolute http(s) URL",
+            )
+        return stripped.rstrip("/")
 
     @field_validator("oauth_public_key_pem")
     @classmethod
@@ -474,6 +505,11 @@ class MCPServerConfig(BaseModel):
 
         oauth_issuer = cls._parse_required_env_str(source, cls.ENV_OAUTH_ISSUER)
         resource_server_url = cls._parse_required_env_str(source, cls.ENV_RESOURCE_URL)
+        approval_ui_base_url_kwargs: dict[str, object] = {}
+        if cls.ENV_APPROVAL_UI_BASE_URL in source:
+            approval_ui_base_url_kwargs["approval_ui_base_url"] = cls._parse_required_env_str(
+                source, cls.ENV_APPROVAL_UI_BASE_URL
+            )
         oauth_public_key_pem = cls._parse_required_env_str(source, cls.ENV_OAUTH_PUBLIC_KEY_PEM)
         oauth_algorithms = cls._parse_csv_env(
             source, cls.ENV_OAUTH_ALGORITHMS, cls.DEFAULT_OAUTH_ALGORITHMS
@@ -589,6 +625,7 @@ class MCPServerConfig(BaseModel):
                 max_steps_per_trace=max_steps_per_trace,
                 tools_list_ttl_ms=tools_list_ttl_ms,
                 tools_list_cache_scope=cache_scope,
+                **approval_ui_base_url_kwargs,
             )
         except ValidationError as exc:
             raise MCPConfigError(

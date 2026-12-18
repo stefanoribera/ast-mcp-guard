@@ -26,6 +26,9 @@ class EngineErrorCode(StrEnum):
     LEDGER_LOAD_ERROR = "LEDGER_LOAD_ERROR"
     LEDGER_SETTLEMENT_ERROR = "LEDGER_SETTLEMENT_ERROR"
     LEDGER_VALIDATION_ERROR = "LEDGER_VALIDATION_ERROR"
+    APPROVAL_LOAD_ERROR = "APPROVAL_LOAD_ERROR"
+    APPROVAL_STORE_ERROR = "APPROVAL_STORE_ERROR"
+    APPROVAL_VALIDATION_ERROR = "APPROVAL_VALIDATION_ERROR"
 
 
 class GuardEngineError(Exception):
@@ -78,3 +81,7 @@ class FactsProviderError(GuardEngineError):
 
 class CreditLedgerError(GuardEngineError):
     """Raised when reading, validating, or settling SLA credits in CreditLedger fails."""
+
+
+class ApprovalRepositoryError(GuardEngineError):
+    """Raised when reading, storing, or transitioning approval records fails."""

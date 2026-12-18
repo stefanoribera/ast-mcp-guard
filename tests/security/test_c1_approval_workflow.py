@@ -22,8 +22,6 @@ from sec_contract import (
     was_executed,
 )
 
-pytestmark = pytest.mark.xfail(strict=True, reason="C1 open: docs/security/AUDIT-2026-12.md#c1")
-
 
 class _Flow:
     """One high-value claim (1000.00 USD > 500.00 threshold) started by agent-1."""
