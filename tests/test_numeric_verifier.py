@@ -1,6 +1,6 @@
 """Unit tests for deterministic Decimal SLA arithmetic and claim verification."""
 
-from decimal import Decimal
+from decimal import Decimal, getcontext, localcontext
 
 import pytest
 
@@ -30,6 +30,99 @@ def test_parse_strict_decimal_valid_and_rejected() -> None:
     with pytest.raises(NumericVerificationError) as non_finite_dec:
         NumericVerifier.parse_strict_decimal(Decimal("NaN"), "amount")
     assert non_finite_dec.value.code == EngineErrorCode.NUMERIC_INVALID_DECIMAL
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        " 1",
+        "1 ",
+        "1\n",
+        "\t1.00",
+        "1_000",
+        "1e3",
+        "1E-2",
+        "+1",
+        "00",
+        "01",
+        "-01.00",
+        "007.5",
+        ".5",
+        "5.",
+        "-",
+        "--1",
+        "1,000.00",
+        "0x10",
+        "1.0000000",
+        "1000000000000000",
+        "-1000000000000000.00",
+        "\u0661\u0662",
+        "1.\u0665",
+        "\uff11",
+        10**15,
+        -(10**15),
+        10**400,
+        Decimal("1E+15"),
+        Decimal("-1000000000000000.01"),
+        Decimal("1E+999999"),
+        Decimal("sNaN"),
+        Decimal("-Infinity"),
+    ],
+)
+def test_parse_strict_decimal_rejects_non_canonical_and_oversized_values(
+    bad_value: object,
+) -> None:
+    """Verify strings outside the canonical ASCII form and magnitudes >= 10**15 are rejected."""
+    with pytest.raises(NumericVerificationError) as exc_info:
+        NumericVerifier.parse_strict_decimal(bad_value, "field")
+    assert exc_info.value.code == EngineErrorCode.NUMERIC_INVALID_DECIMAL
+
+
+def test_parse_strict_decimal_accepts_values_up_to_the_magnitude_limit() -> None:
+    """Verify the canonical boundary values parse exactly for str, int, and Decimal input."""
+    for text in ("0", "-0.01", "0.000001", "999999999999999.999999", "-999999999999999"):
+        assert NumericVerifier.parse_strict_decimal(text, "field") == Decimal(text)
+    assert NumericVerifier.parse_strict_decimal(10**15 - 1, "field") == Decimal(10**15 - 1)
+    assert NumericVerifier.parse_strict_decimal(1 - 10**15, "field") == Decimal(1 - 10**15)
+    largest = Decimal("999999999999999.9999999999")
+    assert NumericVerifier.parse_strict_decimal(largest, "field") == largest
+
+
+def test_arithmetic_runs_in_the_shared_bounded_context() -> None:
+    """Verify results ignore the ambient context and Decimal traps become engine errors."""
+    verifier = NumericVerifier()
+    shared = NumericVerifier.ARITHMETIC_CONTEXT
+    assert (shared.prec, shared.Emax, shared.Emin) == (34, 99, -99)
+
+    credit_input = SLACreditInput(
+        monthly_invoice_usd=Decimal("123456789012.35"),
+        observed_uptime_pct=Decimal("99.0000"),
+        committed_sla_pct=Decimal("99.9500"),
+        tier_credit_rate_pct=Decimal("10.00"),
+        max_monthly_cap_pct=Decimal("25.00"),
+    )
+    with localcontext() as ambient:
+        ambient.prec = 4
+        assert verifier.compute_uptime_pct(43200, 45) == Decimal("99.8958")
+        result = verifier.compute_sla_credit(credit_input)
+        assert getcontext().prec == 4
+    assert result.gross_credit_usd == Decimal("12345678901.24")
+    assert result.max_monthly_cap_usd == Decimal("30864197253.09")
+    assert verifier.compute_uptime_pct(999_999_999_999_999, 1) == Decimal("100.0000")
+
+    failing_operations = (
+        lambda: Decimal("9E+99") * 10,
+        lambda: Decimal(1) / Decimal(0),
+        lambda: Decimal("1E+40").quantize(Decimal("0.01")),
+    )
+    for operation in failing_operations:
+        with (
+            pytest.raises(NumericVerificationError) as exc_info,
+            NumericVerifier.bounded_arithmetic(),
+        ):
+            operation()
+        assert exc_info.value.code == EngineErrorCode.NUMERIC_INVALID_DECIMAL
+    assert not any(shared.flags.values())
 
 
 def test_quantize_round_half_up() -> None:

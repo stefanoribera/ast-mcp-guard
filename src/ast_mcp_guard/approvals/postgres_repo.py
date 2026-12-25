@@ -1,7 +1,6 @@
 """PostgreSQL 18 ApprovalRepository enforcing atomic transitions and unit-of-work settle."""
 
 from collections.abc import Mapping
-from datetime import UTC
 from decimal import Decimal
 from typing import ClassVar
 from uuid import UUID
@@ -79,8 +78,8 @@ INSERT INTO approvals (
     %(status)s,
     %(approver_subject)s,
     %(reason)s,
-    %(created_at)s,
-    %(expires_at)s,
+    CURRENT_TIMESTAMP,
+    CURRENT_TIMESTAMP + %(ttl)s,
     %(decided_at)s
 )
 ON CONFLICT (approval_id) DO NOTHING
@@ -227,6 +226,38 @@ WHERE account_id = %(account_id)s
   AND incident_id = %(incident_id)s
   AND billing_period = %(billing_period)s
   AND status IN ('pending', 'approved')
+LIMIT 1;
+""".strip()
+
+    SELECT_DECLINED_DECISION_SQL: ClassVar[str] = """
+SELECT
+    approval_id,
+    tenant_id,
+    requester_subject,
+    requester_client_id,
+    tool_name,
+    arguments_sha256,
+    account_id,
+    incident_id,
+    billing_period,
+    policy_id,
+    policy_version,
+    net_credit_usd,
+    status,
+    approver_subject,
+    reason,
+    created_at,
+    expires_at,
+    decided_at
+FROM approvals
+WHERE account_id = %(account_id)s
+  AND incident_id = %(incident_id)s
+  AND billing_period = %(billing_period)s
+  AND policy_id = %(policy_id)s
+  AND policy_version = %(policy_version)s
+  AND net_credit_usd = %(net_credit_usd)s
+  AND status = 'declined'
+ORDER BY decided_at, approval_id
 LIMIT 1;
 """.strip()
 
@@ -411,7 +442,11 @@ LIMIT 1;
         conn: psycopg.Connection[object],
         record: ApprovalRecord,
     ) -> ApprovalRecord:
-        """Persist a new pending ApprovalRecord via conn unless the claim has a live approval."""
+        """Persist a new pending ApprovalRecord via conn unless the claim has a live approval.
+
+        The database clock stamps created_at and expires_at (created_at plus the TTL of record),
+        because every later expiry check in this repository also uses the database clock.
+        """
         validated = ApprovalValidator.validate_new_record(record)
         try:
             with conn.cursor() as cur:
@@ -433,8 +468,7 @@ LIMIT 1;
                         "status": str(validated.status),
                         "approver_subject": validated.approver_subject,
                         "reason": validated.reason,
-                        "created_at": validated.created_at.astimezone(UTC),
-                        "expires_at": validated.expires_at.astimezone(UTC),
+                        "ttl": validated.expires_at - validated.created_at,
                         "decided_at": validated.decided_at,
                     },
                 )
@@ -463,7 +497,9 @@ LIMIT 1;
         """Open the single live approval of a claim in one PostgreSQL transaction via conn.
 
         The transaction first takes an advisory lock on the claim, so expiring stale live
-        approvals, looking up the live one, and inserting cannot interleave per claim.
+        approvals, looking up the live one, and inserting cannot interleave per claim. Deciding
+        takes no such lock, so declined approvals are looked up after the live one: an approval
+        declined in between is then seen by the second lookup.
         """
         validated = ApprovalValidator.validate_new_record(record)
         claim_params = {
@@ -487,6 +523,18 @@ LIMIT 1;
                 cur.execute(cls.SELECT_LIVE_CLAIM_APPROVAL_SQL, claim_params)
                 live_row = cur.fetchone()
                 if live_row is None:
+                    cur.execute(
+                        cls.SELECT_DECLINED_DECISION_SQL,
+                        {
+                            **claim_params,
+                            "policy_id": validated.policy_id,
+                            "policy_version": validated.policy_version,
+                            "net_credit_usd": validated.net_credit_usd,
+                        },
+                    )
+                    declined_row = cur.fetchone()
+                    if declined_row is not None:
+                        return cls._row_to_record(declined_row)
                     return cls.create_from_connection(conn, validated)
                 live = cls._row_to_record(live_row)
                 if ApprovalValidator.is_same_claim_request(live, validated):

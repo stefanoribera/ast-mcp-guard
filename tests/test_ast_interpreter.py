@@ -1,7 +1,7 @@
 """Unit and security tests for ASTInterpreter and static module hygiene."""
 
 import ast
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from pathlib import Path
 
 import pytest
@@ -111,6 +111,13 @@ def test_literals_decimals_and_lists() -> None:
         ("-Infinity", EngineErrorCode.NUMERIC_INVALID_DECIMAL),
         ("not-a-number", EngineErrorCode.NUMERIC_INVALID_DECIMAL),
         ("", EngineErrorCode.NUMERIC_INVALID_DECIMAL),
+        (" 1.00", EngineErrorCode.NUMERIC_INVALID_DECIMAL),
+        ("1_000", EngineErrorCode.NUMERIC_INVALID_DECIMAL),
+        ("1e3", EngineErrorCode.NUMERIC_INVALID_DECIMAL),
+        ("+1", EngineErrorCode.NUMERIC_INVALID_DECIMAL),
+        ("01", EngineErrorCode.NUMERIC_INVALID_DECIMAL),
+        ("\u0661", EngineErrorCode.NUMERIC_INVALID_DECIMAL),
+        ("1000000000000000", EngineErrorCode.NUMERIC_INVALID_DECIMAL),
     ],
 )
 def test_decimal_node_rejects_invalid_values(
@@ -543,6 +550,30 @@ def test_arithmetic_round_and_if_expr() -> None:
             {"type": ASTNodeType.IF_EXPR, "cond": _lit(1), "then": _dec("1"), "else": _dec("0")},
             {},
         )
+
+
+def test_arith_and_round_fail_closed_on_overflow_and_precision_loss() -> None:
+    """Verify arith and round nodes run in the bounded context whatever the ambient one is."""
+    interp = ASTInterpreter()
+
+    def _arith(op: ArithOperator, left: object, right: object) -> dict[str, object]:
+        return {"type": ASTNodeType.ARITH, "op": op, "left": _lit(left), "right": _lit(right)}
+
+    for node in (
+        _arith(ArithOperator.MUL, 10**60, 10**60),
+        _arith(ArithOperator.ADD, 10**200, 1),
+        {"type": ASTNodeType.ROUND, "value": _lit(10**40), "scale": 2},
+    ):
+        with pytest.raises(NumericVerificationError) as exc_info:
+            interp.evaluate(node, {})
+        assert exc_info.value.code == EngineErrorCode.NUMERIC_INVALID_DECIMAL
+
+    with localcontext() as ambient:
+        ambient.prec = 3
+        assert interp.evaluate(_arith(ArithOperator.ADD, 123456, 1), {}) == Decimal(123457)
+        assert interp.evaluate(
+            {"type": ASTNodeType.ROUND, "value": _dec("123456.005"), "scale": 2}, {}
+        ) == Decimal("123456.01")
 
 
 def test_recursion_depth_guard_and_malformed_nodes() -> None:

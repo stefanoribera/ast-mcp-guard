@@ -1,9 +1,19 @@
 """Deterministic Decimal arithmetic and SLA credit verification engine."""
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import (
+    ROUND_HALF_UP,
+    Context,
+    Decimal,
+    DecimalException,
+    DivisionByZero,
+    InvalidOperation,
+    Overflow,
+    localcontext,
+)
 from typing import ClassVar
 
 from ast_mcp_guard.engine.errors import EngineErrorCode, NumericVerificationError
@@ -43,10 +53,39 @@ class NumericVerifier:
     HUNDRED: Decimal = Decimal("100")
     ZERO_USD: Decimal = Decimal("0.00")
     DEFAULT_APPROVAL_THRESHOLD_USD: Decimal = Decimal("500.00")
+    STRICT_DECIMAL_RE: ClassVar[re.Pattern[str]] = re.compile(
+        r"-?(?:0|[1-9]\d{0,14})(?:\.\d{1,6})?",
+        re.ASCII,
+    )
+    MAGNITUDE_LIMIT: ClassVar[int] = 10**15
+    ARITHMETIC_CONTEXT: ClassVar[Context] = Context(
+        prec=34,
+        rounding=ROUND_HALF_UP,
+        Emin=-99,
+        Emax=99,
+        traps=[InvalidOperation, Overflow, DivisionByZero],
+    )
+
+    @classmethod
+    @contextmanager
+    def bounded_arithmetic(cls) -> Iterator[None]:
+        """Run Decimal arithmetic in a copy of ARITHMETIC_CONTEXT, failing closed on traps."""
+        try:
+            with localcontext(cls.ARITHMETIC_CONTEXT):
+                yield
+        except DecimalException as exc:
+            raise NumericVerificationError(
+                EngineErrorCode.NUMERIC_INVALID_DECIMAL,
+                "Decimal arithmetic exceeded the supported range or precision",
+                {"error_type": type(exc).__name__},
+            ) from exc
 
     @classmethod
     def parse_strict_decimal(cls, value: object, field_name: str) -> Decimal:
-        """Parse Decimal, non-bool int, or canonical numeric str; reject float and non-finite."""
+        """Parse Decimal, non-bool int, or canonical numeric str below 10**15 in magnitude.
+
+        Strings must match STRICT_DECIMAL_RE exactly; floats and non-finite values are rejected.
+        """
         if isinstance(value, float):
             raise NumericVerificationError(
                 EngineErrorCode.NUMERIC_FLOAT_FORBIDDEN,
@@ -59,26 +98,18 @@ class NumericVerifier:
                 f"Boolean value cannot be parsed as Decimal for '{field_name}'",
                 {"field": field_name},
             )
+        if isinstance(value, str):
+            if cls.STRICT_DECIMAL_RE.fullmatch(value) is None:
+                raise NumericVerificationError(
+                    EngineErrorCode.NUMERIC_INVALID_DECIMAL,
+                    f"Invalid Decimal string for '{field_name}'",
+                    {"field": field_name},
+                )
+            return Decimal(value)
         if isinstance(value, Decimal):
             dec = value
         elif isinstance(value, int):
             dec = Decimal(value)
-        elif isinstance(value, str):
-            stripped = value.strip()
-            if not stripped:
-                raise NumericVerificationError(
-                    EngineErrorCode.NUMERIC_INVALID_DECIMAL,
-                    f"Empty string cannot be parsed as Decimal for '{field_name}'",
-                    {"field": field_name},
-                )
-            try:
-                dec = Decimal(stripped)
-            except InvalidOperation as exc:
-                raise NumericVerificationError(
-                    EngineErrorCode.NUMERIC_INVALID_DECIMAL,
-                    f"Invalid Decimal string for '{field_name}': {value!r}",
-                    {"field": field_name},
-                ) from exc
         else:
             raise NumericVerificationError(
                 EngineErrorCode.NUMERIC_INVALID_DECIMAL,
@@ -90,6 +121,12 @@ class NumericVerifier:
             raise NumericVerificationError(
                 EngineErrorCode.NUMERIC_INVALID_DECIMAL,
                 f"Non-finite Decimal value forbidden for '{field_name}'",
+                {"field": field_name},
+            )
+        if dec.copy_abs() >= cls.MAGNITUDE_LIMIT:
+            raise NumericVerificationError(
+                EngineErrorCode.NUMERIC_INVALID_DECIMAL,
+                f"Decimal magnitude out of supported range for '{field_name}'",
                 {"field": field_name},
             )
         return dec
@@ -131,8 +168,9 @@ class NumericVerifier:
                 {"downtime_minutes": str(downtime), "total_minutes": str(total)},
             )
 
-        uptime_ratio = (total - downtime) / total
-        return self.quantize_pct(uptime_ratio * self.HUNDRED)
+        with self.bounded_arithmetic():
+            uptime_ratio = (total - downtime) / total
+            return self.quantize_pct(uptime_ratio * self.HUNDRED)
 
     def compute_sla_credit(self, credit_input: SLACreditInput) -> SLACreditResult:
         """Compute deterministic SLA credit, monthly cap clamping, and approval flag."""
@@ -175,11 +213,14 @@ class NumericVerifier:
             approval_threshold=approval_threshold,
         )
 
-        max_monthly_cap_usd = self.quantize_usd(invoice * (cap_pct / self.HUNDRED))
-        remaining_cap_usd = max(
-            self.ZERO_USD,
-            self.quantize_usd(max_monthly_cap_usd - prior_credits),
-        )
+        with self.bounded_arithmetic():
+            max_monthly_cap_usd = self.quantize_usd(invoice * (cap_pct / self.HUNDRED))
+            remaining_cap_usd = max(
+                self.ZERO_USD,
+                self.quantize_usd(max_monthly_cap_usd - prior_credits),
+            )
+            gross_credit_usd = self.quantize_usd(invoice * (rate / self.HUNDRED))
+            approval_threshold_usd = self.quantize_usd(approval_threshold)
 
         if observed >= committed:
             return SLACreditResult(
@@ -192,10 +233,9 @@ class NumericVerifier:
                 requires_human_approval=False,
             )
 
-        gross_credit_usd = self.quantize_usd(invoice * (rate / self.HUNDRED))
         capped = gross_credit_usd > remaining_cap_usd
         net_credit_usd = remaining_cap_usd if capped else gross_credit_usd
-        requires_human_approval = net_credit_usd > self.quantize_usd(approval_threshold)
+        requires_human_approval = net_credit_usd > approval_threshold_usd
 
         return SLACreditResult(
             sla_breached=True,

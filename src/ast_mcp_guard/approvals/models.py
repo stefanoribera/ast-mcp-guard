@@ -89,6 +89,8 @@ class ApprovalDecisionRequest(BaseModel):
             return None
         if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
             raise ValueError("reason must not contain control characters")
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+            raise ValueError("reason must be encodable as UTF-8")
         stripped = value.strip()
         if not stripped:
             return None
@@ -128,6 +130,19 @@ class ApprovalValidator:
             and existing.requester_client_id == candidate.requester_client_id
             and existing.tool_name == candidate.tool_name
             and existing.arguments_sha256 == candidate.arguments_sha256
+            and existing.policy_id == candidate.policy_id
+            and existing.policy_version == candidate.policy_version
+            and existing.net_credit_usd == candidate.net_credit_usd
+        )
+
+    @staticmethod
+    def is_declined_decision(existing: ApprovalRecord, candidate: ApprovalRecord) -> bool:
+        """Return True if existing already declined the decision that candidate asks for."""
+        return (
+            existing.status == ApprovalStatus.DECLINED
+            and existing.account_id == candidate.account_id
+            and existing.incident_id == candidate.incident_id
+            and existing.billing_period == candidate.billing_period
             and existing.policy_id == candidate.policy_id
             and existing.policy_version == candidate.policy_version
             and existing.net_credit_usd == candidate.net_credit_usd

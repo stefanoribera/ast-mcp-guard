@@ -1,5 +1,6 @@
 """Tests for ApprovalRepository, PostgreSQL 18 approval schema, and Carbon C1 security checks."""
 
+import asyncio
 import json
 import secrets
 import time
@@ -40,6 +41,7 @@ from ast_mcp_guard.ledger import (
     StaleSettledTotalError,
 )
 from ast_mcp_guard.mcp import ApprovalGate, MCPConfigError, MCPServerConfig, create_app
+from ast_mcp_guard.mcp.approval_routes import ApprovalRoutes
 
 
 def _make_keypair() -> tuple[Ed25519PrivateKey, str]:
@@ -319,7 +321,7 @@ def test_in_memory_open_claim_approval_idempotent_conflict_and_expiry_reopen() -
         "tenant_id": "tenant-beta",
         "requester_subject": "agent-2",
         "requester_client_id": "client-agent-2",
-        "tool_name": "verify_sla_calculation",
+        "tool_name": "another_tool",
         "arguments_sha256": "0" * 64,
         "policy_id": "finops_sla_v2",
         "policy_version": "1.0.1",
@@ -361,10 +363,37 @@ def test_in_memory_open_claim_approval_idempotent_conflict_and_expiry_reopen() -
     assert expired.status == ApprovalStatus.EXPIRED
     assert expired.approver_subject == "finops-approver-1"
 
-    # A declined approval is not live, so the claim can be requested again.
-    repo.decide(reopened.approval_id, approver_subject="finops-approver-1", approved=False)
-    after_decline = repo.open_claim_approval(_sample_record(now_utc=now[0]))
-    assert after_decline.approval_id not in (first.approval_id, reopened.approval_id)
+    # A decline is final for the same decision, whoever asks and whatever the arguments say.
+    declined = repo.decide(
+        reopened.approval_id, approver_subject="finops-approver-1", approved=False
+    )
+    now[0] = now[0] + timedelta(days=30)
+    for repeated in (
+        _sample_record(now_utc=now[0]),
+        replace(_sample_record(now_utc=now[0]), arguments_sha256="0" * 64),
+        replace(_sample_record(now_utc=now[0]), requester_subject="agent-3"),
+    ):
+        assert repo.open_claim_approval(repeated) == declined
+        assert repo.get(repeated.approval_id) is None
+
+    # The decline covers neither another claim nor a decision that has changed since.
+    assert (
+        repo.open_claim_approval(
+            replace(_sample_record(now_utc=now[0]), incident_id="inc_WORK0004")
+        ).status
+        == ApprovalStatus.PENDING
+    )
+    changed_decisions: dict[str, object] = {
+        "policy_id": "finops_sla_v2",
+        "policy_version": "1.0.1",
+        "net_credit_usd": Decimal("999.99"),
+    }
+    for field_name, value in changed_decisions.items():
+        changed = replace(_sample_record(now_utc=now[0]), **{field_name: value})
+        assert repo.open_claim_approval(changed) == changed, field_name
+        assert repo.get(declined.approval_id) == declined
+        # Declining the changed decision frees the claim for the next one.
+        repo.decide(changed.approval_id, approver_subject="finops-approver-1", approved=False)
 
     # Reusing a stored approval ID for another claim fails closed.
     with pytest.raises(ApprovalConflictError):
@@ -431,6 +460,8 @@ def test_approval_validation_and_gate_constraints() -> None:
     """Verify ApprovalDecisionRequest, ApprovalValidator, and ApprovalGate fail closed."""
     with pytest.raises(ValueError, match="control characters"):
         ApprovalDecisionRequest.model_validate({"approved": True, "reason": "bad\x00note"})
+    with pytest.raises(ValueError, match="encodable as UTF-8"):
+        ApprovalDecisionRequest.model_validate({"approved": False, "reason": "bad\ud800note"})
 
     req = ApprovalDecisionRequest.model_validate({"approved": False, "reason": "   "})
     assert req.reason is None
@@ -689,14 +720,15 @@ def test_postgres_open_claim_approval_and_stale_settle_via_fake_connections() ->
         "billing_period": pending.billing_period,
     }
 
-    # No live approval: lock, expire stale rows, look up, insert, all in one transaction.
-    open_conn = _FakeApprovalConnection([None, _row_dict_from_record(pending)])
+    # No live or declined approval: lock, expire, two lookups, insert, all in one transaction.
+    open_conn = _FakeApprovalConnection([None, None, _row_dict_from_record(pending)])
     opened = PostgresApprovalRepository.open_claim_approval_from_connection(open_conn, pending)  # type: ignore[arg-type]
     assert opened == pending
     assert [sql for sql, _params in open_conn.cursor_obj.calls] == [
         PostgresApprovalRepository.LOCK_CLAIM_SQL,
         PostgresApprovalRepository.EXPIRE_CLAIM_APPROVALS_SQL,
         PostgresApprovalRepository.SELECT_LIVE_CLAIM_APPROVAL_SQL,
+        PostgresApprovalRepository.SELECT_DECLINED_DECISION_SQL,
         PostgresApprovalRepository.INSERT_APPROVAL_SQL,
     ]
     assert open_conn.cursor_obj.calls[0][1] == {
@@ -706,6 +738,19 @@ def test_postgres_open_claim_approval_and_stale_settle_via_fake_connections() ->
     }
     assert open_conn.cursor_obj.calls[1][1] == claim_params
     assert open_conn.cursor_obj.calls[2][1] == claim_params
+    assert open_conn.cursor_obj.calls[3][1] == {
+        **claim_params,
+        "policy_id": pending.policy_id,
+        "policy_version": pending.policy_version,
+        "net_credit_usd": pending.net_credit_usd,
+    }
+
+    # The application sends only the TTL; the database clock stamps both timestamps.
+    insert_params = open_conn.cursor_obj.calls[4][1]
+    assert isinstance(insert_params, dict)
+    assert insert_params["ttl"] == timedelta(seconds=300)
+    assert {"created_at", "expires_at"}.isdisjoint(insert_params)
+    assert "CURRENT_TIMESTAMP + %(ttl)s" in PostgresApprovalRepository.INSERT_APPROVAL_SQL
     assert (open_conn.tx_started, open_conn.tx_committed, open_conn.tx_rolled_back) == (1, 1, 0)
     assert "status IN ('pending', 'approved')" in (
         PostgresApprovalRepository.EXPIRE_CLAIM_APPROVALS_SQL
@@ -733,6 +778,25 @@ def test_postgres_open_claim_approval_and_stale_settle_via_fake_connections() ->
             sql for sql, _params in same_conn.cursor_obj.calls
         ]
         assert same_conn.tx_committed == 1
+
+    # A declined approval of the same decision is returned as stored, nothing inserted.
+    declined = replace(
+        existing,
+        requester_subject="agent-other",
+        status=ApprovalStatus.DECLINED,
+        approver_subject="finops-approver-1",
+        reason="Insufficient evidence",
+        decided_at=now + timedelta(seconds=10),
+    )
+    declined_conn = _FakeApprovalConnection([None, _row_dict_from_record(declined)])
+    assert (
+        PostgresApprovalRepository.open_claim_approval_from_connection(declined_conn, pending)  # type: ignore[arg-type]
+        == declined
+    )
+    assert PostgresApprovalRepository.INSERT_APPROVAL_SQL not in [
+        sql for sql, _params in declined_conn.cursor_obj.calls
+    ]
+    assert (declined_conn.tx_committed, declined_conn.tx_rolled_back) == (1, 0)
 
     # Differing live approval: conflict that carries only the new record's ID, rolled back.
     differing = replace(pending, arguments_sha256="1" * 64)
@@ -1092,11 +1156,27 @@ def test_first_round_approval_requests_are_deduplicated_per_claim() -> None:
         assert same.json()["result"]["_meta"]["approval_id"] == approval_id
         assert same.json()["result"]["requestState"].startswith("v1.")
 
-        # Fresh trace_ids, or another requester, cannot queue further approvals for the claim.
+        # Fresh trace_ids of the same requester resume the same approval.
+        for index in range(5):
+            resumed = client.post(
+                "/mcp",
+                headers=_mcp_headers(requester),
+                json=_call_body({**args, "trace_id": f"trace-dedupe-flood-{index}"}, req_id=3),
+            )
+            assert resumed.status_code == 200
+            assert resumed.json()["result"]["resultType"] == "input_required"
+            assert resumed.json()["result"]["_meta"]["approval_id"] == approval_id
+
+        # Another requester, client, or claimed amount cannot queue a further approval.
+        same_subject_other_client = _mint_jwt(
+            signing_key, subject="agent-requester", client_id="client-second"
+        )
         conflicting_calls = [
-            (requester, {**args, "trace_id": f"trace-dedupe-flood-{index}"}) for index in range(5)
+            (other_requester, args),
+            (other_requester, {**args, "trace_id": "trace-dedupe-other"}),
+            (same_subject_other_client, args),
+            (requester, {**args, "claimed_credit_usd": "1000.00"}),
         ]
-        conflicting_calls.append((other_requester, args))
         for index, (bearer, call_args) in enumerate(conflicting_calls):
             conflict = client.post(
                 "/mcp", headers=_mcp_headers(bearer), json=_call_body(call_args, req_id=10 + index)
@@ -1127,10 +1207,16 @@ def test_first_round_approval_requests_are_deduplicated_per_claim() -> None:
             "/mcp", headers=_mcp_headers(requester), json=_call_body(args, req_id=20)
         )
         assert same_after_approval.json()["result"]["_meta"]["approval_id"] == approval_id
-        blocked_after_approval = client.post(
+        new_trace_after_approval = client.post(
             "/mcp",
             headers=_mcp_headers(requester),
             json=_call_body({**args, "trace_id": "trace-dedupe-2"}, req_id=21),
+        )
+        assert new_trace_after_approval.json()["result"]["_meta"]["approval_id"] == approval_id
+        blocked_after_approval = client.post(
+            "/mcp",
+            headers=_mcp_headers(other_requester),
+            json=_call_body({**args, "trace_id": "trace-dedupe-2"}, req_id=22),
         )
         assert blocked_after_approval.json()["error"]["data"]["code"] == "APPROVAL_ALREADY_PENDING"
         assert list(repo._records) == [approval_id]
@@ -1155,6 +1241,372 @@ def test_first_round_approval_requests_are_deduplicated_per_claim() -> None:
     assert reopened_record.status == ApprovalStatus.PENDING
     assert reopened_record.requester_subject == "agent-other"
     assert list(repo._records) == [approval_id, new_approval_id]
+
+
+class _ApprovalScenario:
+    """App with an in-memory repository and an adjustable clock, plus minted identities."""
+
+    def __init__(self, *, require_origin: bool = False) -> None:
+        self.signing_key, public_pem = _make_keypair()
+        self.now = datetime.now(UTC)
+        self.period = (self.now - timedelta(days=2)).strftime("%Y-%m")
+        self.repo = InMemoryApprovalRepository(now_fn=lambda: self.now)
+        self.ledger = InMemoryCreditLedger(now_fn=lambda: self.now)
+        self.app = create_app(
+            MCPServerConfig(
+                hmac_secret=SecretStr(secrets.token_hex(32)),
+                oauth_issuer="https://idp.example.test",
+                resource_server_url="http://localhost:8000/mcp",
+                oauth_public_key_pem=public_pem,
+                approval_ttl_seconds=120,
+                require_origin=require_origin,
+            ),
+            facts_provider=_make_facts(self.period),
+            approval_repository=self.repo,
+            credit_ledger=self.ledger,
+            now_fn=lambda: self.now,
+        )
+        self.requester = _mint_jwt(self.signing_key, subject="agent-requester")
+        self.approver = _mint_jwt(
+            self.signing_key, subject="approver-alpha", scopes=("sla:approve",)
+        )
+
+    def client(self) -> TestClient:
+        return TestClient(self.app, base_url="http://localhost:8000")
+
+    def call(
+        self,
+        client: TestClient,
+        trace_id: str,
+        *,
+        bearer: str | None = None,
+        request_state: str | None = None,
+    ) -> dict[str, object]:
+        resp = client.post(
+            "/mcp",
+            headers=_mcp_headers(bearer if bearer is not None else self.requester),
+            json=_call_body(
+                {
+                    "trace_id": trace_id,
+                    "account_id": "acct_WORK0001",
+                    "incident_id": "inc_WORK0001",
+                    "billing_period": self.period,
+                },
+                request_state=request_state,
+            ),
+        )
+        assert resp.status_code in (200, 400), resp.text
+        return resp.json()
+
+    def open_approval(self, client: TestClient, trace_id: str) -> tuple[str, str]:
+        """Start the claim and return (approval_id, sealed requestState)."""
+        result = self.call(client, trace_id)["result"]
+        assert isinstance(result, dict)
+        assert result["resultType"] == "input_required"
+        return result["_meta"]["approval_id"], result["requestState"]
+
+    def decide(
+        self, client: TestClient, approval_id: str, *, approved: bool, reason: str | None = None
+    ) -> None:
+        resp = client.post(
+            f"/approvals/{approval_id}/decision",
+            headers={"Authorization": f"Bearer {self.approver}"},
+            json={"approved": approved, "reason": reason},
+        )
+        assert resp.status_code == 200
+
+
+def test_poll_until_exhausted_then_new_trace_collects_the_approved_credit() -> None:
+    """Verify an approval outlives the step budget of the trace that requested it."""
+    scenario = _ApprovalScenario()
+    with scenario.client() as client:
+        approval_id, first_state = scenario.open_approval(client, "trace-poll-1")
+        for _ in range(4):
+            polled = scenario.call(client, "trace-poll-1", request_state=first_state)
+            assert polled["result"]["resultType"] == "input_required"  # type: ignore[index]
+        exhausted = scenario.call(client, "trace-poll-1", request_state=first_state)
+        assert exhausted["error"]["data"]["code"] == "STEP_BUDGET_EXCEEDED"  # type: ignore[index]
+
+        # A second trace opened while pending keeps an old state with budget left.
+        second_id, second_state = scenario.open_approval(client, "trace-poll-2")
+        scenario.decide(client, approval_id, approved=True, reason="Verified outage")
+        third_id, third_state = scenario.open_approval(client, "trace-poll-3")
+        assert second_id == third_id == approval_id
+        assert len({first_state, second_state, third_state}) == 3
+        assert list(scenario.repo._records) == [approval_id]
+
+        # The SDK boundary still binds every requestState to its own trace_id.
+        crossed = scenario.call(client, "trace-poll-3", request_state=second_state)
+        assert crossed["error"]["data"] == {"reason": "invalid_request_state"}  # type: ignore[index]
+
+        executed = scenario.call(client, "trace-poll-3", request_state=third_state)
+        content = executed["result"]["structuredContent"]  # type: ignore[index]
+        assert content["executed"] is True
+        assert content["net_credit_usd"] == "1000.00"
+        assert content["trace_id"] == "trace-poll-3"
+
+        for trace_id, state in (("trace-poll-2", second_state), ("trace-poll-3", third_state)):
+            replay = scenario.call(client, trace_id, request_state=state)
+            assert replay["error"]["data"]["code"] == "APPROVAL_CONSUMED"  # type: ignore[index]
+        restarted = scenario.call(client, "trace-poll-4")
+        restarted_content = restarted["result"]["structuredContent"]  # type: ignore[index]
+        assert restarted_content["matched_rule_id"] == "duplicate_claim"
+        assert restarted_content["executed"] is False
+
+    assert list(scenario.repo._records) == [approval_id]
+    assert scenario.ledger.settled_total("acct_WORK0001", scenario.period) == Decimal("1000.00")
+
+
+def test_declined_claim_stays_declined_for_every_later_first_round_call() -> None:
+    """Verify a decline is final over HTTP and later callers learn nothing about the approver."""
+    scenario = _ApprovalScenario()
+    other_agent = _mint_jwt(scenario.signing_key, subject="agent-other")
+    with scenario.client() as client:
+        approval_id, state = scenario.open_approval(client, "trace-decline-1")
+        scenario.decide(client, approval_id, approved=False, reason="Evidence is missing")
+        scenario.now += timedelta(seconds=121)
+
+        for bearer, trace_id in (
+            (scenario.requester, "trace-decline-1"),
+            (scenario.requester, "trace-decline-2"),
+            (other_agent, "trace-decline-3"),
+        ):
+            again = scenario.call(client, trace_id, bearer=bearer)
+            result = again["result"]
+            assert isinstance(result, dict)
+            assert result["resultType"] == "complete"
+            assert result["isError"] is False
+            content = result["structuredContent"]
+            assert content["outcome"] == "deny"
+            assert content["executed"] is False
+            assert content["matched_rule_id"] == "approval_declined"
+            assert content["reason"] == "A human approver has already declined this SLA credit."
+            assert content["approval_verified"] is False
+            assert "approver_id" not in content
+            assert "approver-alpha" not in json.dumps(again)
+            assert "Evidence is missing" not in json.dumps(again)
+            assert approval_id not in json.dumps(again)
+
+        # The original requester still gets the full decision through its own requestState.
+        retried = scenario.call(client, "trace-decline-1", request_state=state)
+        retried_content = retried["result"]["structuredContent"]  # type: ignore[index]
+        assert retried_content["outcome"] == "deny"
+        assert retried_content["reason"] == "Evidence is missing"
+        assert retried_content["approver_id"] == "approver-alpha"
+
+    assert list(scenario.repo._records) == [approval_id]
+    assert not scenario.ledger.is_settled("acct_WORK0001", "inc_WORK0001", scenario.period)
+
+
+def test_approver_can_view_the_approval_behind_the_elicitation_url() -> None:
+    """Verify GET /approvals/{id}: exact body, expiry display, no-store, authn, scope, 404s."""
+    scenario = _ApprovalScenario()
+    with scenario.client() as client:
+        first_round = scenario.call(client, "trace-view-1")["result"]
+        assert isinstance(first_round, dict)
+        approval_id = first_round["_meta"]["approval_id"]
+        url = first_round["inputRequests"]["finops_human_approval"]["params"]["url"]
+        assert url == f"http://localhost:8000/approvals/{approval_id}"
+        auth = {"Authorization": f"Bearer {scenario.approver}"}
+
+        viewed = client.get(url, headers=auth)
+        assert viewed.status_code == 200
+        assert viewed.headers["cache-control"] == "no-store"
+        created_at = scenario.now
+        pending_body = {
+            "approval_id": approval_id,
+            "status": "pending",
+            "account_id": "acct_WORK0001",
+            "incident_id": "inc_WORK0001",
+            "billing_period": scenario.period,
+            "net_credit_usd": "1000.00",
+            "policy_id": "finops_sla_v1",
+            "policy_version": "1.0.0",
+            "requester_subject": "agent-requester",
+            "requester_client_id": "client-agent-requester",
+            "created_at": created_at.isoformat(),
+            "expires_at": (created_at + timedelta(seconds=120)).isoformat(),
+            "decided_at": None,
+            "approver_subject": None,
+            "reason": None,
+        }
+        assert viewed.json() == pending_body
+        assert created_at.isoformat().endswith("+00:00")
+
+        # Authentication and scope: same answers as the decision endpoint.
+        for bad_headers in (
+            {},
+            {"Authorization": "Bearer not-a-jwt"},
+            {"Authorization": "Basic x"},
+        ):
+            unauthenticated = client.get(url, headers=bad_headers)
+            assert unauthenticated.status_code == 401
+            assert unauthenticated.headers["www-authenticate"] == 'Bearer error="invalid_token"'
+        no_scope = client.get(url, headers={"Authorization": f"Bearer {scenario.requester}"})
+        assert no_scope.status_code == 403
+
+        # Foreign, unknown, and malformed identifiers are indistinguishable.
+        foreign = _mint_jwt(
+            scenario.signing_key,
+            subject="approver-beta",
+            tenant_id="tenant-beta",
+            scopes=("sla:approve",),
+        )
+        misses = [
+            client.get(url, headers={"Authorization": f"Bearer {foreign}"}),
+            client.get(f"/approvals/{uuid.uuid7()}", headers=auth),
+            client.get("/approvals/not-a-uuid", headers=auth),
+        ]
+        assert [miss.status_code for miss in misses] == [404, 404, 404]
+        assert {miss.content for miss in misses} == {b'{"detail":"Approval not found"}'}
+        assert len({tuple(sorted(miss.headers.items())) for miss in misses}) == 1
+
+        # Decided, then past expires_at: an approved record is shown as expired.
+        scenario.now += timedelta(seconds=60)
+        scenario.decide(client, approval_id, approved=True, reason="Verified outage")
+        approved_body = {
+            **pending_body,
+            "status": "approved",
+            "decided_at": scenario.now.isoformat(),
+            "approver_subject": "approver-alpha",
+            "reason": "Verified outage",
+        }
+        assert client.get(url, headers=auth).json() == approved_body
+        scenario.now = created_at + timedelta(seconds=120)
+        assert client.get(url, headers=auth).json() == {**approved_body, "status": "expired"}
+        stored = scenario.repo.get(approval_id)
+        assert stored is not None
+        assert stored.status == ApprovalStatus.APPROVED
+
+    # Pending past expires_at is shown as expired; a decline never expires.
+    declined_scenario = _ApprovalScenario()
+    with declined_scenario.client() as client:
+        auth = {"Authorization": f"Bearer {declined_scenario.approver}"}
+        approval_id, _state = declined_scenario.open_approval(client, "trace-view-2")
+        opened_at = declined_scenario.now
+        declined_scenario.now = opened_at + timedelta(seconds=120)
+        assert client.get(f"/approvals/{approval_id}", headers=auth).json()["status"] == "expired"
+        declined_scenario.now = opened_at
+        declined_scenario.decide(client, approval_id, approved=False)
+        declined_scenario.now = opened_at + timedelta(seconds=500)
+        assert client.get(f"/approvals/{approval_id}", headers=auth).json()["status"] == "declined"
+
+
+def test_approvals_routes_enforce_host_and_origin_allowlists_before_authentication() -> None:
+    """Verify Host 421 and Origin 403 on both routes, ahead of 401, with Origin optional."""
+    scenario = _ApprovalScenario(require_origin=True)
+    with scenario.client() as client:
+        approval_id = str(uuid.uuid7())
+        routes = (
+            ("GET", f"/approvals/{approval_id}"),
+            ("POST", f"/approvals/{approval_id}/decision"),
+        )
+        auth = {"Authorization": f"Bearer {scenario.approver}"}
+        for method, path in routes:
+            for headers in ({}, auth):
+                bad_host = client.request(
+                    method, path, headers={**headers, "Host": "evil.example.com"}
+                )
+                assert bad_host.status_code == 421
+                for origin in ("https://evil.example.com", "null"):
+                    bad_origin = client.request(method, path, headers={**headers, "Origin": origin})
+                    assert bad_origin.status_code == 403
+                    assert bad_origin.text == "Invalid Origin header"
+            body = {"approved": True} if method == "POST" else None
+            for origin_headers in ({}, {"Origin": "http://localhost:3000"}):
+                assert client.request(method, path, headers=origin_headers).status_code == 401
+                admitted = client.request(
+                    method, path, headers={**auth, **origin_headers}, json=body
+                )
+                assert admitted.status_code == 404
+
+
+def test_decision_body_is_capped_after_authentication() -> None:
+    """Verify 413 for declared and received oversize, at the exact cap, after authn and scope."""
+    scenario = _ApprovalScenario()
+    cap = ApprovalRoutes.MAX_DECISION_BODY_BYTES
+    assert cap == 4096
+    with scenario.client() as client:
+        approval_id, _state = scenario.open_approval(client, "trace-body-1")
+        path = f"/approvals/{approval_id}/decision"
+        auth = {"Authorization": f"Bearer {scenario.approver}"}
+        payload = b'{"approved": true}'
+
+        oversized = payload.ljust(cap + 1)
+        declared = client.post(path, headers=auth, content=oversized)
+        assert declared.request.headers["content-length"] == str(cap + 1)
+        assert declared.status_code == 413
+        chunked = client.post(
+            path, headers=auth, content=(oversized[i : i + 512] for i in range(0, cap + 1, 512))
+        )
+        assert "content-length" not in chunked.request.headers
+        assert chunked.status_code == 413
+
+        # Authentication and scope come first.
+        assert client.post(path, content=oversized).status_code == 401
+        no_scope = {"Authorization": f"Bearer {scenario.requester}"}
+        assert client.post(path, headers=no_scope, content=oversized).status_code == 403
+
+        stored = scenario.repo.get(approval_id)
+        assert stored is not None
+        assert stored.status == ApprovalStatus.PENDING
+        assert client.post(path, headers=auth, content=b"[" * cap).status_code == 422
+        assert client.post(path, headers=auth, content=payload.ljust(cap)).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("content_length", "authenticated", "expected_status", "expected_reads"),
+    [
+        (None, True, 413, 5),
+        (b"18", True, 413, 5),
+        (b"4097", True, 413, 0),
+        (b"invalid", True, 413, 0),
+        (None, False, 401, 0),
+    ],
+)
+def test_decision_body_reading_stops_at_the_cap(
+    content_length: bytes | None,
+    authenticated: bool,
+    expected_status: int,
+    expected_reads: int,
+) -> None:
+    """Verify an endless body is abandoned at the cap and never read when refused earlier."""
+    scenario = _ApprovalScenario()
+    path = f"/approvals/{uuid.uuid7()}/decision"
+    headers = [(b"host", b"localhost:8000")]
+    if authenticated:
+        headers.append((b"authorization", f"Bearer {scenario.approver}".encode("ascii")))
+    if content_length is not None:
+        headers.append((b"content-length", content_length))
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "root_path": "",
+        "headers": headers,
+        "client": ("127.0.0.1", 50000),
+        "server": ("localhost", 8000),
+    }
+    reads = 0
+    statuses: list[int] = []
+
+    async def _receive() -> dict[str, object]:
+        nonlocal reads
+        reads += 1
+        return {"type": "http.request", "body": b" " * 1024, "more_body": True}
+
+    async def _send(message: dict[str, object]) -> None:
+        if message["type"] == "http.response.start":
+            statuses.append(int(str(message["status"])))
+
+    asyncio.run(scenario.app(scope, _receive, _send))  # type: ignore[arg-type]
+    assert statuses == [expected_status]
+    assert reads == expected_reads
 
 
 class _RivalSettlesFirstLedger(InMemoryCreditLedger):

@@ -13,6 +13,7 @@ import secrets
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -31,7 +32,12 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from pydantic import SecretStr
 
-from ast_mcp_guard.approvals import ApprovalRecord, PostgresApprovalRepository
+from ast_mcp_guard.approvals import (
+    ApprovalConflictError,
+    ApprovalRecord,
+    ApprovalStatus,
+    PostgresApprovalRepository,
+)
 from ast_mcp_guard.ledger import PostgresCreditLedger
 from ast_mcp_guard.mcp.config import MCPServerConfig
 from ast_mcp_guard.mcp.server import create_app
@@ -127,6 +133,16 @@ class PostgresEnv:
             "FROM approvals WHERE account_id = %s ORDER BY created_at, approval_id",
             (account_id,),
         )
+
+    def wait_past_expiry(self, approval_id: str) -> None:
+        """Block until the database clock is past expires_at; the host clock may step back."""
+        deadline = time.monotonic() + WAIT_SECONDS
+        while self.query(
+            "SELECT expires_at >= clock_timestamp() FROM approvals WHERE approval_id = %s",
+            (approval_id,),
+        ) != [(False,)]:
+            assert time.monotonic() < deadline, "approval did not expire in time"
+            time.sleep(0.05)
 
 
 @dataclass(frozen=True)
@@ -559,18 +575,266 @@ def test_concurrent_first_round_calls_open_one_pending_approval(
     ]
 
     with _client(create_app(config)) as client:
+        # A new trace_id of the same requester resumes the approval; another requester conflicts.
         _, other_trace = sec.call_tool(
             client,
             harness.mint(subject="agent-1"),
             harness.claim_args(account.account_id, incident_id, _trace("dedupe-other")),
         )
-    assert sec.error_code(other_trace) == "APPROVAL_ALREADY_PENDING"
-    assert approval_id not in str(other_trace)
-    assert "1000.00" not in str(other_trace)
+        _, other_requester = sec.call_tool(
+            client,
+            harness.mint(subject="agent-2"),
+            harness.claim_args(account.account_id, incident_id, _trace("dedupe-rival")),
+        )
+    assert sec.result_of(other_trace).get("resultType") == "input_required"
+    assert sec.result_of(other_trace)["_meta"]["approval_id"] == approval_id
+    assert sec.error_code(other_requester) == "APPROVAL_ALREADY_PENDING"
+    assert approval_id not in str(other_requester)
+    assert "1000.00" not in str(other_requester)
     assert pg_env.approval_rows(account.account_id) == [
         (approval_id, "pending", Decimal("1000.00"), None)
     ]
     assert pg_env.ledger_rows(account.account_id) == []
+
+
+def _new_record(
+    harness: Any,
+    account: SeededAccount,
+    *,
+    created_at: datetime,
+    ttl_seconds: int = 300,
+) -> ApprovalRecord:
+    """Return a pending 1000.00 approval record for the first incident of account."""
+    return ApprovalRecord(
+        approval_id=str(uuid.uuid7()),
+        tenant_id=Contract.TENANT_ALPHA,
+        requester_subject="agent-1",
+        requester_client_id="client-agent-1",
+        tool_name=Contract.TOOL,
+        arguments_sha256="a" * 64,
+        account_id=account.account_id,
+        incident_id=account.incident_ids[0],
+        billing_period=harness.period,
+        policy_id="finops_sla_v1",
+        policy_version="1.0.0",
+        net_credit_usd=Decimal("1000.00"),
+        status=ApprovalStatus.PENDING,
+        approver_subject=None,
+        reason=None,
+        created_at=created_at,
+        expires_at=created_at + timedelta(seconds=ttl_seconds),
+        decided_at=None,
+    )
+
+
+def test_exhausted_trace_is_replaced_by_a_new_one_after_approval(
+    pg_env: PostgresEnv,
+    harness: Any,
+) -> None:
+    account = _seed_account(pg_env, harness, invoice_usd="5000.00", incidents=1)
+    incident_id = account.incident_ids[0]
+    requester = harness.mint(subject="agent-1")
+    approver = harness.mint(subject="finops-approver-1", scopes=(Contract.APPROVE_SCOPE,))
+    first_trace, second_trace = _trace("poll-a"), _trace("poll-b")
+    first_args = harness.claim_args(account.account_id, incident_id, first_trace)
+    second_args = harness.claim_args(account.account_id, incident_id, second_trace)
+
+    with _client(create_app(_config(pg_env, harness))) as client:
+        _, first = sec.call_tool(client, requester, first_args)
+        first_state = str(sec.result_of(first)["requestState"])
+        approval_id = str(sec.result_of(first)["_meta"]["approval_id"])
+        for _ in range(4):
+            _, polled = sec.call_tool(client, requester, first_args, request_state=first_state)
+            assert sec.result_of(polled).get("resultType") == "input_required"
+        _, exhausted = sec.call_tool(client, requester, first_args, request_state=first_state)
+        assert sec.error_code(exhausted) == "STEP_BUDGET_EXCEEDED"
+        assert sec.decide(client, approver, approval_id, approved=True) == 200
+
+        _, resumed = sec.call_tool(client, requester, second_args)
+        assert sec.result_of(resumed).get("resultType") == "input_required"
+        assert sec.result_of(resumed)["_meta"]["approval_id"] == approval_id
+        second_state = str(sec.result_of(resumed)["requestState"])
+        assert second_state != first_state
+        _, executed = sec.call_tool(client, requester, second_args, request_state=second_state)
+        assert sec.structured(executed).get("executed") is True
+
+    # A fresh instance has a fresh step budget; the old requestState still cannot execute.
+    with _client(create_app(_config(pg_env, harness))) as client:
+        for arguments, state in ((first_args, first_state), (second_args, second_state)):
+            _, replay = sec.call_tool(client, requester, arguments, request_state=state)
+            assert sec.error_code(replay) == "APPROVAL_CONSUMED"
+
+    assert pg_env.approval_rows(account.account_id) == [
+        (approval_id, "consumed", Decimal("1000.00"), "finops-approver-1")
+    ]
+    assert pg_env.ledger_rows(account.account_id) == [
+        (incident_id, Decimal("1000.00"), second_trace, approval_id)
+    ]
+
+
+def test_concurrent_requests_after_a_decline_do_not_create_a_record(
+    pg_env: PostgresEnv,
+    harness: Any,
+) -> None:
+    account = _seed_account(pg_env, harness, invoice_usd="5000.00", incidents=1)
+    incident_id = account.incident_ids[0]
+    config = _config(pg_env, harness)
+    approver = harness.mint(subject="finops-approver-1", scopes=(Contract.APPROVE_SCOPE,))
+    with _client(create_app(config)) as client:
+        _, first = sec.call_tool(
+            client,
+            harness.mint(subject="agent-1"),
+            harness.claim_args(account.account_id, incident_id, _trace("decline-a")),
+        )
+        approval_id = str(sec.result_of(first)["_meta"]["approval_id"])
+        assert (
+            sec.decide(client, approver, approval_id, approved=False, reason="Evidence is missing")
+            == 200
+        )
+    declined_rows = [(approval_id, "declined", Decimal("1000.00"), "finops-approver-1")]
+    assert pg_env.approval_rows(account.account_id) == declined_rows
+
+    barrier = threading.Barrier(2)
+    apps = [
+        create_app(
+            config,
+            approval_repository=BarrierApprovalRepository(
+                pg_env.app_dsn,
+                barrier=barrier,
+                default_scope_id=config.default_policy_id,
+            ),
+        )
+        for _ in range(2)
+    ]
+
+    def _worker(index: int) -> Callable[[], dict[str, object]]:
+        bearer = harness.mint(subject=f"agent-{index + 1}")
+        arguments = harness.claim_args(account.account_id, incident_id, _trace("decline-b"))
+        return lambda: _call_on_own_app(apps[index], bearer, arguments)
+
+    for payload in _run_concurrently([_worker(0), _worker(1)]):
+        content = sec.structured(payload)
+        assert content.get("outcome") == "deny"
+        assert content.get("executed") is False
+        assert content.get("matched_rule_id") == "approval_declined"
+        assert content.get("reason") == "A human approver has already declined this SLA credit."
+        assert "finops-approver-1" not in str(payload)
+        assert "Evidence is missing" not in str(payload)
+    assert pg_env.approval_rows(account.account_id) == declined_rows
+    assert pg_env.ledger_rows(account.account_id) == []
+
+    # A changed amount or policy version is a new decision and may be requested again.
+    repo = PostgresApprovalRepository(pg_env.app_dsn)
+    same = _new_record(harness, account, created_at=datetime.now(UTC))
+    assert repo.open_claim_approval(same).approval_id == approval_id
+    for changed in (
+        replace(same, net_credit_usd=Decimal("999.99")),
+        replace(same, approval_id=str(uuid.uuid7()), policy_version="1.0.1"),
+    ):
+        opened = repo.open_claim_approval(changed)
+        assert opened.approval_id == changed.approval_id
+        assert opened.status == ApprovalStatus.PENDING
+        repo.decide(opened.approval_id, approver_subject="finops-approver-1", approved=False)
+
+
+def test_approval_view_reads_the_stored_row(pg_env: PostgresEnv, harness: Any) -> None:
+    account = _seed_account(pg_env, harness, invoice_usd="5000.00", incidents=1)
+    approver = harness.mint(subject="finops-approver-1", scopes=(Contract.APPROVE_SCOPE,))
+    foreign = harness.mint(
+        subject="finops-approver-9",
+        tenant=Contract.TENANT_BETA,
+        scopes=(Contract.APPROVE_SCOPE,),
+    )
+    auth = {"Authorization": f"Bearer {approver}"}
+
+    with _client(create_app(_config(pg_env, harness))) as client:
+        _, first = sec.call_tool(
+            client,
+            harness.mint(subject="agent-1"),
+            harness.claim_args(account.account_id, account.incident_ids[0], _trace("view")),
+        )
+        approval_id = str(sec.result_of(first)["_meta"]["approval_id"])
+        path = f"/approvals/{approval_id}"
+
+        misses = [
+            client.get(path, headers={"Authorization": f"Bearer {foreign}"}),
+            client.get(f"/approvals/{uuid.uuid7()}", headers=auth),
+            client.get("/approvals/not-a-uuid", headers=auth),
+        ]
+        assert [miss.status_code for miss in misses] == [404, 404, 404]
+        assert len({miss.content for miss in misses}) == 1
+
+        pending = client.get(path, headers=auth)
+        assert pending.status_code == 200
+        assert pending.headers["cache-control"] == "no-store"
+        body = pending.json()
+        assert body["status"] == "pending"
+        assert body["net_credit_usd"] == "1000.00"
+        assert body["requester_subject"] == "agent-1"
+        assert body["decided_at"] is None
+        assert sec.decide(client, approver, approval_id, approved=True, reason="Verified") == 200
+        decided = client.get(path, headers=auth).json()
+
+    ((created_at, expires_at, decided_at),) = pg_env.query(
+        "SELECT created_at, expires_at, decided_at FROM approvals WHERE approval_id = %s",
+        (approval_id,),
+    )
+    assert isinstance(created_at, datetime)
+    assert isinstance(expires_at, datetime)
+    assert isinstance(decided_at, datetime)
+    assert decided == {
+        "approval_id": approval_id,
+        "status": "approved",
+        "account_id": account.account_id,
+        "incident_id": account.incident_ids[0],
+        "billing_period": harness.period,
+        "net_credit_usd": "1000.00",
+        "policy_id": "finops_sla_v1",
+        "policy_version": "1.0.0",
+        "requester_subject": "agent-1",
+        "requester_client_id": "client-agent-1",
+        "created_at": created_at.astimezone(UTC).isoformat(),
+        "expires_at": expires_at.astimezone(UTC).isoformat(),
+        "decided_at": decided_at.astimezone(UTC).isoformat(),
+        "approver_subject": "finops-approver-1",
+        "reason": "Verified",
+    }
+
+    # The stored row stays approved after expires_at; the view reports it as expired.
+    later = expires_at.astimezone(UTC) + timedelta(seconds=1)
+    with _client(create_app(_config(pg_env, harness), now_fn=lambda: later)) as client:
+        assert client.get(path, headers=auth).json() == {**decided, "status": "expired"}
+    assert pg_env.approval_rows(account.account_id) == [
+        (approval_id, "approved", Decimal("1000.00"), "finops-approver-1")
+    ]
+
+
+@pytest.mark.parametrize("skew", [timedelta(hours=-6), timedelta(hours=6)])
+def test_approval_expiry_uses_the_database_clock_only(
+    pg_env: PostgresEnv,
+    harness: Any,
+    skew: timedelta,
+) -> None:
+    account = _seed_account(pg_env, harness, invoice_usd="5000.00", incidents=1)
+    repo = PostgresApprovalRepository(pg_env.app_dsn)
+    submitted = _new_record(harness, account, created_at=datetime.now(UTC) + skew, ttl_seconds=2)
+
+    ((before,),) = pg_env.query("SELECT clock_timestamp()")
+    stored = repo.open_claim_approval(submitted)
+    ((after,),) = pg_env.query("SELECT clock_timestamp()")
+    assert isinstance(before, datetime)
+    assert isinstance(after, datetime)
+    assert before <= stored.created_at <= after
+    assert stored.expires_at - stored.created_at == timedelta(seconds=2)
+    assert repo.get(stored.approval_id) == stored
+
+    # A wrong application clock neither expires the approval early nor keeps it alive.
+    approved = repo.decide(stored.approval_id, approver_subject="finops-approver-1", approved=True)
+    assert approved.status == ApprovalStatus.APPROVED
+    pg_env.wait_past_expiry(stored.approval_id)
+    with pytest.raises(ApprovalConflictError) as expired_exc:
+        repo.consume(stored.approval_id)
+    assert expired_exc.value.current_status == ApprovalStatus.EXPIRED
 
 
 def test_expired_pending_approval_does_not_block_a_new_one(
@@ -593,7 +857,7 @@ def test_expired_pending_approval_does_not_block_a_new_one(
         ]
 
         # PostgreSQL never expired rows on its own; the stale row is still pending here.
-        time.sleep(1.5)
+        pg_env.wait_past_expiry(first_id)
         assert pg_env.approval_rows(account.account_id) == [
             (first_id, "pending", Decimal("1000.00"), None)
         ]

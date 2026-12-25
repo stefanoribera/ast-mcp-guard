@@ -67,11 +67,14 @@ class InMemoryApprovalRepository:
             return self._insert_locked(validated)
 
     def open_claim_approval(self, record: ApprovalRecord) -> ApprovalRecord:
-        """Return the identical live approval of the claim, or persist record as the only one."""
+        """Return the identical live or declined approval of the claim, or persist record."""
         validated = ApprovalValidator.validate_new_record(record)
         with self._lock:
             live = self._live_claim_approval_locked(validated)
             if live is None:
+                for existing in self._records.values():
+                    if ApprovalValidator.is_declined_decision(existing, validated):
+                        return existing
                 return self._insert_locked(validated)
             if ApprovalValidator.is_same_claim_request(live, validated):
                 return live

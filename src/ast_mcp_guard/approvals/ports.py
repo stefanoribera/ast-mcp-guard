@@ -23,7 +23,15 @@ class ApprovalRepository(Protocol):
         A live approval is pending or approved and not past expires_at; at most one exists
         per (account_id, incident_id, billing_period). Live approvals past expires_at are
         first moved to expired. An identical live approval is returned unchanged, a differing
-        one raises ApprovalConflictError, otherwise record is persisted and returned.
+        one raises ApprovalConflictError.
+
+        Without a live approval, a decline is final for the same decision: if the claim has a
+        declined approval with the same policy_id, policy_version, and net_credit_usd, that
+        declined record is returned, whoever requested it, and nothing is persisted. Callers
+        must check the returned status. Otherwise record is persisted and returned.
+
+        The repository may restamp created_at and expires_at with its own clock; the TTL
+        (expires_at - created_at) of record is preserved.
         """
         ...
 

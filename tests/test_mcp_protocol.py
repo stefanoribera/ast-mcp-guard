@@ -30,13 +30,12 @@ from pydantic import SecretStr
 from ast_mcp_guard.facts import JsonFixtureFactsProvider
 from ast_mcp_guard.mcp import (
     ApprovalGate,
+    AuthenticatedPrincipal,
     JWTAccessTokenVerifier,
     MCPConfigError,
     MCPConfigMissingSecretError,
     MCPGuardErrorCode,
     MCPServerConfig,
-    StepBudgetExceededError,
-    StepLimiter,
     create_app,
     current_principal,
 )
@@ -656,8 +655,7 @@ def test_healthz_and_sep2549_tools_list() -> None:
         assert result["resultType"] == "complete"
         assert result["ttlMs"] == 300_000
         assert result["cacheScope"] == "public"
-        tool_names = {tool["name"] for tool in result["tools"]}
-        assert tool_names == {"evaluate_sla_credit", "verify_sla_calculation"}
+        assert [tool["name"] for tool in result["tools"]] == ["evaluate_sla_credit"]
 
 
 def test_stateless_invariants_reject_sse_get_initialize_and_session_id() -> None:
@@ -818,7 +816,7 @@ def test_sep2243_header_body_matching_and_malformed_requests() -> None:
 
         wrong_name = client.post(
             "/mcp",
-            headers=_mcp_headers(method="tools/call", name="verify_sla_calculation"),
+            headers=_mcp_headers(method="tools/call", name="approve_sla_credit"),
             json=_tools_call_body(
                 name="evaluate_sla_credit",
                 arguments=_base_claim_args(),
@@ -977,33 +975,14 @@ def test_valid_tool_calls_below_and_at_threshold_plus_engine_errors() -> None:
         assert smuggle_err.json()["error"]["code"] == -32602
         assert smuggle_err.json()["error"]["data"]["code"] == "ARGUMENTS_INVALID"
 
-        float_err = client.post(
+        # The former calculation tool is unknown, and unknown tools consume no step budget.
+        unknown_tool = client.post(
             "/mcp",
             headers=_mcp_headers(method="tools/call", name="verify_sla_calculation"),
             json=_tools_call_body(
                 name="verify_sla_calculation",
                 arguments={
-                    "trace_id": "trace-float",
-                    "monthly_invoice_usd": 2000.5,
-                    "committed_sla_pct": "99.95",
-                    "tier_credit_rate_pct": "10.00",
-                    "max_monthly_cap_pct": "25.00",
-                    "observed_uptime_pct": "99.80",
-                },
-            ),
-        )
-        assert float_err.status_code == 200
-        float_res = float_err.json()["result"]
-        assert float_res["isError"] is True
-        assert float_res["structuredContent"]["error_code"] == "NUMERIC_FLOAT_FORBIDDEN"
-
-        verify_resp = client.post(
-            "/mcp",
-            headers=_mcp_headers(method="tools/call", name="verify_sla_calculation"),
-            json=_tools_call_body(
-                name="verify_sla_calculation",
-                arguments={
-                    "trace_id": "trace-verify-calc",
+                    "trace_id": "trace-unknown-tool",
                     "monthly_invoice_usd": "3000.00",
                     "committed_sla_pct": "99.95",
                     "tier_credit_rate_pct": "10.00",
@@ -1014,10 +993,33 @@ def test_valid_tool_calls_below_and_at_threshold_plus_engine_errors() -> None:
                 },
             ),
         )
-        assert verify_resp.status_code == 200
-        verify_sc = verify_resp.json()["result"]["structuredContent"]
-        assert verify_sc["net_credit_usd"] == "300.00"
-        assert verify_sc["claimed_credit_verified_usd"] == "300.00"
+        assert unknown_tool.status_code == 400
+        assert unknown_tool.json()["error"]["code"] == -32602
+        assert unknown_tool.json()["error"]["message"] == "Unknown tool: verify_sla_calculation"
+        caller = AuthenticatedPrincipal(
+            subject="agent-protocol-test",
+            client_id="client-protocol-test",
+            tenant_id=TEST_TENANT_ID,
+            scopes=("sla:evaluate",),
+        )
+        limiter = app.state.guard.step_limiter
+        assert limiter.get_step_count(caller, "trace-unknown-tool") == 0
+        assert limiter.get_step_count(caller, "trace-smuggle") == 1
+
+        float_err = client.post(
+            "/mcp",
+            headers=_mcp_headers(method="tools/call", name="evaluate_sla_credit"),
+            json=_tools_call_body(
+                name="evaluate_sla_credit",
+                arguments={
+                    **_base_claim_args(trace_id="trace-float"),
+                    "claimed_credit_usd": 200.5,
+                },
+            ),
+        )
+        assert float_err.status_code == 400
+        assert float_err.json()["error"]["code"] == -32602
+        assert float_err.json()["error"]["data"]["code"] == "ARGUMENTS_INVALID"
 
 
 def test_step_budget_exhaustion_per_trace_id() -> None:
@@ -1088,16 +1090,43 @@ def test_step_budget_exhaustion_per_trace_id() -> None:
         assert missing_trace.status_code == 400
         assert missing_trace.json()["error"]["data"]["code"] == "INVALID_TRACE_ID"
 
-    limiter = StepLimiter(max_steps=5, max_tracked_traces=2)
-    limiter.record_step("t1")
-    limiter.record_step("t2")
-    limiter.record_step("t3")
-    assert limiter.get_step_count("t1") == 0
-    assert limiter.get_step_count("t3") == 1
-    for _ in range(4):
-        limiter.record_step("t3")
-    with pytest.raises(StepBudgetExceededError):
-        limiter.record_step("t3")
+
+def test_step_budget_is_isolated_per_authenticated_principal_over_http() -> None:
+    """Another tenant or subject cannot burn a victim's budget by reusing its trace_id."""
+    app = create_app(_make_config(max_steps_per_trace=5), facts_provider=_make_facts_provider())
+    shared_trace = "trace-shared-victim"
+    arguments = _base_claim_args(
+        trace_id=shared_trace,
+        account_id="acct_PROTO0003",
+        incident_id="inc_PROTO0301",
+    )
+    attackers = (
+        _mint_token(tenant_id="tenant-beta"),
+        _mint_token(subject="agent-neighbour"),
+    )
+
+    with _client(app) as client:
+
+        def _call(bearer: str | None = None) -> dict[str, object]:
+            return client.post(
+                "/mcp",
+                headers=_mcp_headers(
+                    method="tools/call", name="evaluate_sla_credit", bearer=bearer
+                ),
+                json=_tools_call_body(name="evaluate_sla_credit", arguments=arguments),
+            ).json()
+
+        for attacker in attackers:
+            for _ in range(5):
+                assert "STEP_BUDGET_EXCEEDED" not in json.dumps(_call(attacker))
+            refused = _call(attacker)["error"]
+            assert isinstance(refused, dict)
+            assert refused["data"]["code"] == "STEP_BUDGET_EXCEEDED"
+            assert shared_trace not in json.dumps(refused)
+
+        victim = _call()["result"]
+        assert isinstance(victim, dict)
+        assert victim["structuredContent"]["step_budget"]["current_step"] == 1
 
 
 def test_request_state_boundary_tamper_expiry_and_binding() -> None:

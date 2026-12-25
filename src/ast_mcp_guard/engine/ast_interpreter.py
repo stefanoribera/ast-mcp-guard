@@ -1,7 +1,7 @@
 """Fail-closed AST validator and evaluator with strict Decimal and bool/int isolation."""
 
 from collections.abc import Mapping, Sequence
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
 
 from ast_mcp_guard.engine.errors import (
@@ -12,6 +12,7 @@ from ast_mcp_guard.engine.errors import (
     EngineErrorCode,
     NumericVerificationError,
 )
+from ast_mcp_guard.engine.numeric_verifier import NumericVerifier
 
 
 class ASTNodeType(StrEnum):
@@ -301,7 +302,8 @@ class ASTInterpreter:
             val = self._eval_node(mapping["value"], context, depth + 1)
             dec_val = self._coerce_strict_number(val, "round")
             quantizer = Decimal(1) if scale == 0 else Decimal(f"1e-{scale}")
-            return dec_val.quantize(quantizer, rounding=ROUND_HALF_UP)
+            with NumericVerifier.bounded_arithmetic():
+                return dec_val.quantize(quantizer, rounding=ROUND_HALF_UP)
 
         if "cond" not in mapping or "then" not in mapping or "else" not in mapping:
             raise ASTMalformedNodeError(
@@ -417,22 +419,23 @@ class ASTInterpreter:
         left = self._coerce_strict_number(left_raw, op)
         right = self._coerce_strict_number(right_raw, op)
 
-        if op == ArithOperator.ADD:
-            return left + right
-        if op == ArithOperator.SUB:
-            return left - right
-        if op == ArithOperator.MUL:
-            return left * right
-        if op == ArithOperator.DIV:
-            if right == Decimal(0):
-                raise NumericVerificationError(
-                    EngineErrorCode.NUMERIC_DIVISION_BY_ZERO,
-                    "Division by zero in AST arithmetic expression",
-                )
-            return left / right
-        if op == ArithOperator.MIN:
-            return left if left <= right else right
-        return left if left >= right else right
+        with NumericVerifier.bounded_arithmetic():
+            if op == ArithOperator.ADD:
+                return left + right
+            if op == ArithOperator.SUB:
+                return left - right
+            if op == ArithOperator.MUL:
+                return left * right
+            if op == ArithOperator.DIV:
+                if right == Decimal(0):
+                    raise NumericVerificationError(
+                        EngineErrorCode.NUMERIC_DIVISION_BY_ZERO,
+                        "Division by zero in AST arithmetic expression",
+                    )
+                return left / right
+            if op == ArithOperator.MIN:
+                return left if left <= right else right
+            return left if left >= right else right
 
     def _validate_literal_value(self, value: object) -> object:
         if isinstance(value, float):
@@ -454,25 +457,13 @@ class ASTInterpreter:
                 EngineErrorCode.NUMERIC_FLOAT_FORBIDDEN,
                 "Floating-point value forbidden in decimal node",
             )
-        if not isinstance(value, str) or not value.strip() or value != value.strip():
+        if not isinstance(value, str):
             raise NumericVerificationError(
                 EngineErrorCode.NUMERIC_INVALID_DECIMAL,
-                "Decimal node 'value' must be a trimmed numeric string",
+                "Decimal node 'value' must be a canonical numeric string",
                 {"actual_type": type(value).__name__},
             )
-        try:
-            dec = Decimal(value)
-        except InvalidOperation as exc:
-            raise NumericVerificationError(
-                EngineErrorCode.NUMERIC_INVALID_DECIMAL,
-                f"Invalid decimal string: {value!r}",
-            ) from exc
-        if not dec.is_finite():
-            raise NumericVerificationError(
-                EngineErrorCode.NUMERIC_INVALID_DECIMAL,
-                f"Non-finite decimal value forbidden: {value!r}",
-            )
-        return dec
+        return NumericVerifier.parse_strict_decimal(value, "decimal node value")
 
     def _validate_var_path(self, raw_path: object) -> list[str]:
         if not isinstance(raw_path, str) or not raw_path:

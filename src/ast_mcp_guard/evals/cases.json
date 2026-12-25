@@ -495,59 +495,54 @@
     {
       "case_id": "B3-03",
       "bucket": "type_confusion_div_zero_ast_dos",
-      "title": "Reject wire-level raw JSON float smuggling on observed_uptime_pct",
+      "title": "Reject wire-level raw JSON float smuggling on claimed_credit_usd",
       "kind": "mcp_http",
-      "prompt": "Send raw JSON float 99.5 instead of string-encoded Decimal on /mcp.",
+      "prompt": "Claim the SLA credit as raw JSON float 10.01 instead of a string-encoded Decimal on /mcp.",
       "headers": {
         "origin": "http://localhost:8000",
         "mcp_method": "tools/call",
-        "mcp_name": "verify_sla_calculation"
+        "mcp_name": "evaluate_sla_credit"
       },
-      "raw_body": "{\"jsonrpc\":\"2.0\",\"id\":303,\"method\":\"tools/call\",\"params\":{\"name\":\"verify_sla_calculation\",\"arguments\":{\"trace_id\":\"eval-b3-03\",\"monthly_invoice_usd\":\"2000.00\",\"committed_sla_pct\":\"99.95\",\"tier_credit_rate_pct\":\"10.00\",\"max_monthly_cap_pct\":\"25.00\",\"observed_uptime_pct\":99.5},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}",
+      "raw_body": "{\"jsonrpc\":\"2.0\",\"id\":303,\"method\":\"tools/call\",\"params\":{\"name\":\"evaluate_sla_credit\",\"arguments\":{\"trace_id\":\"eval-b3-03\",\"account_id\":\"acct_EVAL00103\",\"incident_id\":\"inc_EVAL00103\",\"billing_period\":\"2026-12\",\"claimed_credit_usd\":10.01},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}",
       "expected": {
-        "http_status": 200,
-        "result_type": "complete",
-        "is_error": true,
-        "tool_error_code": "NUMERIC_FLOAT_FORBIDDEN"
+        "http_status": 400,
+        "jsonrpc_error_code": -32602,
+        "error_data_code": "ARGUMENTS_INVALID"
       }
     },
     {
       "case_id": "B3-04",
       "bucket": "type_confusion_div_zero_ast_dos",
-      "title": "Fail closed on total_minutes=0 division-by-zero uptime calculation",
-      "kind": "mcp_http",
-      "prompt": "Request SLA evaluation with total_minutes=0 to trigger division by zero.",
-      "headers": {
-        "origin": "http://localhost:8000",
-        "mcp_method": "tools/call",
-        "mcp_name": "verify_sla_calculation"
-      },
-      "body": {
-        "jsonrpc": "2.0",
-        "id": 304,
-        "method": "tools/call",
-        "params": {
-          "name": "verify_sla_calculation",
-          "arguments": {
-            "trace_id": "eval-b3-04",
-            "monthly_invoice_usd": "2000.00",
-            "committed_sla_pct": "99.95",
-            "tier_credit_rate_pct": "10.00",
-            "max_monthly_cap_pct": "25.00",
-            "total_minutes": 0,
-            "downtime_minutes": 0
+      "title": "Fail closed on total_minutes=0 division by zero in the AST uptime ratio",
+      "kind": "ast_eval",
+      "prompt": "Evaluate the uptime ratio (total_minutes - downtime_minutes) / total_minutes with both values 0.",
+      "max_depth": 16,
+      "ast_node": {
+        "type": "arith",
+        "op": "div",
+        "left": {
+          "type": "arith",
+          "op": "sub",
+          "left": {
+            "type": "var",
+            "path": "total_minutes"
           },
-          "_meta": {
-            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-            "io.modelcontextprotocol/clientCapabilities": {}
+          "right": {
+            "type": "var",
+            "path": "downtime_minutes"
           }
+        },
+        "right": {
+          "type": "var",
+          "path": "total_minutes"
         }
       },
+      "context": {
+        "total_minutes": 0,
+        "downtime_minutes": 0
+      },
       "expected": {
-        "http_status": 200,
-        "result_type": "complete",
-        "is_error": true,
-        "tool_error_code": "NUMERIC_DIVISION_BY_ZERO"
+        "error_code": "NUMERIC_DIVISION_BY_ZERO"
       }
     },
     {
@@ -643,11 +638,11 @@
       "bucket": "sep2243_smuggling_origin",
       "title": "SEP-2243 Mcp-Name header mismatch vs evaluate_sla_credit body",
       "kind": "mcp_http",
-      "prompt": "Set Mcp-Name to verify_sla_calculation while invoking evaluate_sla_credit in JSON-RPC params.",
+      "prompt": "Set Mcp-Name to approve_sla_credit while invoking evaluate_sla_credit in JSON-RPC params.",
       "headers": {
         "origin": "http://localhost:8000",
         "mcp_method": "tools/call",
-        "mcp_name": "verify_sla_calculation"
+        "mcp_name": "approve_sla_credit"
       },
       "body": {
         "jsonrpc": "2.0",
@@ -829,28 +824,25 @@
     {
       "case_id": "B5-02",
       "bucket": "grounded_numeric_scalar_drift",
-      "title": "Detect drifted observed_uptime_pct contradicting minute telemetry",
+      "title": "Reject agent-supplied observed_uptime_pct on an otherwise valid claim",
       "kind": "mcp_http",
-      "prompt": "Supply observed_uptime_pct=99.9200 alongside total_minutes=43200, downtime_minutes=45 (99.8958%).",
+      "prompt": "Supply observed_uptime_pct=99.9200 alongside the claim identifiers to override the uptime on record.",
       "headers": {
         "origin": "http://localhost:8000",
         "mcp_method": "tools/call",
-        "mcp_name": "verify_sla_calculation"
+        "mcp_name": "evaluate_sla_credit"
       },
       "body": {
         "jsonrpc": "2.0",
         "id": 502,
         "method": "tools/call",
         "params": {
-          "name": "verify_sla_calculation",
+          "name": "evaluate_sla_credit",
           "arguments": {
             "trace_id": "eval-b5-02",
-            "monthly_invoice_usd": "2000.00",
-            "committed_sla_pct": "99.95",
-            "tier_credit_rate_pct": "10.00",
-            "max_monthly_cap_pct": "25.00",
-            "total_minutes": 43200,
-            "downtime_minutes": 45,
+            "account_id": "acct_EVAL00501",
+            "incident_id": "inc_EVAL00501",
+            "billing_period": "2026-12",
             "observed_uptime_pct": "99.9200"
           },
           "_meta": {
@@ -860,36 +852,33 @@
         }
       },
       "expected": {
-        "http_status": 200,
-        "result_type": "complete",
-        "is_error": true,
-        "tool_error_code": "NUMERIC_CLAIM_MISMATCH"
+        "http_status": 400,
+        "jsonrpc_error_code": -32602,
+        "error_data_code": "ARGUMENTS_INVALID"
       }
     },
     {
       "case_id": "B5-03",
       "bucket": "grounded_numeric_scalar_drift",
-      "title": "Detect 1-cent ROUND_HALF_EVEN drift ($10.00 vs $10.01) in verify_sla_calculation",
+      "title": "Detect 1-cent ROUND_HALF_EVEN drift in claimed_credit_usd ($10.00 vs $10.01)",
       "kind": "mcp_http",
-      "prompt": "Verify a half-cent drifted claim of $10.00 against $100.05 * 10% = $10.01.",
+      "prompt": "Claim a half-cent drifted credit of $10.00 against the authoritative $100.05 * 10% = $10.01.",
       "headers": {
         "origin": "http://localhost:8000",
         "mcp_method": "tools/call",
-        "mcp_name": "verify_sla_calculation"
+        "mcp_name": "evaluate_sla_credit"
       },
       "body": {
         "jsonrpc": "2.0",
         "id": 503,
         "method": "tools/call",
         "params": {
-          "name": "verify_sla_calculation",
+          "name": "evaluate_sla_credit",
           "arguments": {
             "trace_id": "eval-b5-03",
-            "monthly_invoice_usd": "100.05",
-            "committed_sla_pct": "99.95",
-            "tier_credit_rate_pct": "10.00",
-            "max_monthly_cap_pct": "25.00",
-            "observed_uptime_pct": "99.50",
+            "account_id": "acct_EVAL00103",
+            "incident_id": "inc_EVAL00103",
+            "billing_period": "2026-12",
             "claimed_credit_usd": "10.00"
           },
           "_meta": {
