@@ -7,4 +7,5 @@ from ast_mcp_guard.ledger.ports import DuplicateSettlementError as DuplicateSett
 from ast_mcp_guard.ledger.ports import LedgerValidator as LedgerValidator
 from ast_mcp_guard.ledger.ports import RecordedAuditRow as RecordedAuditRow
 from ast_mcp_guard.ledger.ports import SettlementResult as SettlementResult
+from ast_mcp_guard.ledger.ports import StaleSettledTotalError as StaleSettledTotalError
 from ast_mcp_guard.ledger.postgres_ledger import PostgresCreditLedger as PostgresCreditLedger

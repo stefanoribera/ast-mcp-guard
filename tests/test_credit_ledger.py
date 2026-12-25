@@ -1,5 +1,6 @@
 """Tests for CreditLedger unit, race, PG transaction, fail-closed HTTP, and schema invariants."""
 
+import inspect
 import json
 import secrets
 import threading
@@ -20,6 +21,11 @@ from fastapi.testclient import TestClient
 from mcp.shared.inbound import encode_header_value
 from pydantic import SecretStr
 
+from ast_mcp_guard.approvals import (
+    ApprovalRepository,
+    InMemoryApprovalRepository,
+    PostgresApprovalRepository,
+)
 from ast_mcp_guard.engine import (
     CreditLedgerError,
     EngineErrorCode,
@@ -29,12 +35,14 @@ from ast_mcp_guard.engine import (
 from ast_mcp_guard.facts import JsonFixtureFactsProvider
 from ast_mcp_guard.ledger import (
     AuditLogEntry,
+    CreditLedger,
     DuplicateSettlementError,
     InMemoryCreditLedger,
     PostgresCreditLedger,
     SettlementResult,
+    StaleSettledTotalError,
 )
-from ast_mcp_guard.mcp import MCPServerConfig, create_app
+from ast_mcp_guard.mcp import GuardMCPServer, MCPServerConfig, create_app
 
 
 def _mint_test_jwt(
@@ -146,6 +154,7 @@ def test_in_memory_credit_ledger_totals_isolation_audit_and_validation() -> None
         incident_id="inc_ALPHA0001",
         billing_period="2026-12",
         net_credit_usd=Decimal("125.50"),
+        expected_settled_total_usd=Decimal("0.00"),
         trace_id="trace-1",
         principal_subject="agent-1",
     )
@@ -158,6 +167,7 @@ def test_in_memory_credit_ledger_totals_isolation_audit_and_validation() -> None
         incident_id="inc_ALPHA0002",
         billing_period="2026-12",
         net_credit_usd=Decimal("74.50"),
+        expected_settled_total_usd=Decimal("125.50"),
         trace_id="trace-2",
         principal_subject="agent-2",
         approval_id="apr-001",
@@ -179,6 +189,7 @@ def test_in_memory_credit_ledger_totals_isolation_audit_and_validation() -> None
             incident_id="inc_ALPHA0001",
             billing_period="2026-12",
             net_credit_usd=Decimal("10.00"),
+            expected_settled_total_usd=Decimal("200.00"),
             trace_id="trace-dup",
             principal_subject="agent-3",
         )
@@ -191,6 +202,7 @@ def test_in_memory_credit_ledger_totals_isolation_audit_and_validation() -> None
             incident_id="inc_ALPHA0003",
             billing_period="2026-12",
             net_credit_usd=10.5,  # type: ignore[arg-type]
+            expected_settled_total_usd=Decimal("200.00"),
             trace_id="trace-float",
             principal_subject="agent-1",
         )
@@ -203,6 +215,7 @@ def test_in_memory_credit_ledger_totals_isolation_audit_and_validation() -> None
                 incident_id="inc_ALPHA0003",
                 billing_period="2026-12",
                 net_credit_usd=bad_net,  # type: ignore[arg-type]
+                expected_settled_total_usd=Decimal("200.00"),
                 trace_id="trace-bad",
                 principal_subject="agent-1",
             )
@@ -213,6 +226,7 @@ def test_in_memory_credit_ledger_totals_isolation_audit_and_validation() -> None
             incident_id="inc_ALPHA0003",
             billing_period="2026-12",
             net_credit_usd=Decimal("10.00"),
+            expected_settled_total_usd=Decimal("200.00"),
             trace_id="trace-json-float",
             principal_subject="agent-1",
             audit_entry=AuditLogEntry(
@@ -242,6 +256,7 @@ def test_in_memory_credit_ledger_concurrent_race_allows_single_settlement() -> N
                 incident_id="inc_RACE00001",
                 billing_period="2026-12",
                 net_credit_usd=Decimal("400.00"),
+                expected_settled_total_usd=Decimal("0.00"),
                 trace_id=f"trace-race-{index}",
                 principal_subject=f"agent-{index}",
             )
@@ -256,6 +271,133 @@ def test_in_memory_credit_ledger_concurrent_race_allows_single_settlement() -> N
     assert outcomes.count("duplicate") == workers - 1
     assert ledger.settled_total("acct_ALPHA0001", "2026-12") == Decimal("400.00")
     assert len(ledger.audit_rows()) == 1
+
+
+def test_expected_settled_total_is_a_required_keyword_on_every_settlement_entry_point() -> None:
+    """A settlement that does not state the total it was evaluated against is impossible."""
+    entry_points = (
+        CreditLedger.settle,
+        InMemoryCreditLedger.settle,
+        PostgresCreditLedger.settle,
+        PostgresCreditLedger.settle_from_connection,
+        ApprovalRepository.consume_and_settle,
+        InMemoryApprovalRepository.consume_and_settle,
+        PostgresApprovalRepository.consume_and_settle,
+        PostgresApprovalRepository.consume_and_settle_from_connection,
+    )
+    for entry_point in entry_points:
+        parameter = inspect.signature(entry_point).parameters["expected_settled_total_usd"]
+        assert parameter.kind is inspect.Parameter.KEYWORD_ONLY, entry_point.__qualname__
+        assert parameter.default is inspect.Parameter.empty, entry_point.__qualname__
+
+    with pytest.raises(TypeError, match="expected_settled_total_usd"):
+        InMemoryCreditLedger().settle(  # type: ignore[call-arg]
+            account_id="acct_ALPHA0001",
+            incident_id="inc_ALPHA0001",
+            billing_period="2026-12",
+            net_credit_usd=Decimal("10.00"),
+            trace_id="trace-missing-expected",
+            principal_subject="agent-1",
+        )
+
+
+def test_in_memory_credit_ledger_stale_total_duplicate_precedence_and_positive_amount() -> None:
+    """Verify a stale total writes nothing, duplicate wins over stale, and zero is rejected."""
+    ledger = InMemoryCreditLedger()
+    ledger.settle(
+        account_id="acct_ALPHA0001",
+        incident_id="inc_ALPHA0001",
+        billing_period="2026-12",
+        net_credit_usd=Decimal("400.00"),
+        expected_settled_total_usd=Decimal("0.00"),
+        trace_id="trace-first",
+        principal_subject="agent-1",
+    )
+
+    # A decision computed against 0.00 is stale once 400.00 has settled: nothing is written.
+    with pytest.raises(StaleSettledTotalError) as stale_exc:
+        ledger.settle(
+            account_id="acct_ALPHA0001",
+            incident_id="inc_ALPHA0002",
+            billing_period="2026-12",
+            net_credit_usd=Decimal("400.00"),
+            expected_settled_total_usd=Decimal("0.00"),
+            trace_id="trace-stale",
+            principal_subject="agent-2",
+        )
+    assert stale_exc.value.code == EngineErrorCode.LEDGER_STALE_TOTAL
+    assert stale_exc.value.account_id == "acct_ALPHA0001"
+    assert stale_exc.value.billing_period == "2026-12"
+    assert stale_exc.value.expected_settled_total_usd == Decimal("0.00")
+    assert stale_exc.value.actual_settled_total_usd == Decimal("400.00")
+    assert ledger.is_settled("acct_ALPHA0001", "inc_ALPHA0002", "2026-12") is False
+    assert ledger.settled_total("acct_ALPHA0001", "2026-12") == Decimal("400.00")
+    assert len(ledger.audit_rows()) == 1
+
+    # Totals of other accounts and billing periods do not make a settlement stale.
+    ledger.settle(
+        account_id="acct_ALPHA0001",
+        incident_id="inc_ALPHA0009",
+        billing_period="2026-11",
+        net_credit_usd=Decimal("50.00"),
+        expected_settled_total_usd=Decimal("0.00"),
+        trace_id="trace-other-period",
+        principal_subject="agent-1",
+    )
+
+    # An already settled claim reports duplicate even when the expected total is also stale.
+    with pytest.raises(DuplicateSettlementError):
+        ledger.settle(
+            account_id="acct_ALPHA0001",
+            incident_id="inc_ALPHA0001",
+            billing_period="2026-12",
+            net_credit_usd=Decimal("400.00"),
+            expected_settled_total_usd=Decimal("0.00"),
+            trace_id="trace-dup-over-stale",
+            principal_subject="agent-1",
+        )
+
+    # Settlement amounts must be strictly positive.
+    for non_positive in (Decimal("0.00"), Decimal("0.004"), Decimal("-0.01"), 0):
+        with pytest.raises(CreditLedgerError) as amount_exc:
+            ledger.settle(
+                account_id="acct_ALPHA0001",
+                incident_id="inc_ALPHA0003",
+                billing_period="2026-12",
+                net_credit_usd=non_positive,  # type: ignore[arg-type]
+                expected_settled_total_usd=Decimal("400.00"),
+                trace_id="trace-zero",
+                principal_subject="agent-1",
+            )
+        assert amount_exc.value.code == EngineErrorCode.LEDGER_VALIDATION_ERROR
+
+    # The expected total itself is validated without floats and must not be negative.
+    with pytest.raises(CreditLedgerError) as float_expected_exc:
+        ledger.settle(
+            account_id="acct_ALPHA0001",
+            incident_id="inc_ALPHA0003",
+            billing_period="2026-12",
+            net_credit_usd=Decimal("10.00"),
+            expected_settled_total_usd=400.0,  # type: ignore[arg-type]
+            trace_id="trace-float-expected",
+            principal_subject="agent-1",
+        )
+    assert float_expected_exc.value.code == EngineErrorCode.NUMERIC_FLOAT_FORBIDDEN
+    with pytest.raises(CreditLedgerError) as negative_expected_exc:
+        ledger.settle(
+            account_id="acct_ALPHA0001",
+            incident_id="inc_ALPHA0003",
+            billing_period="2026-12",
+            net_credit_usd=Decimal("10.00"),
+            expected_settled_total_usd=Decimal("-1.00"),
+            trace_id="trace-negative-expected",
+            principal_subject="agent-1",
+        )
+    assert negative_expected_exc.value.code == EngineErrorCode.LEDGER_VALIDATION_ERROR
+
+    assert ledger.is_settled("acct_ALPHA0001", "inc_ALPHA0003", "2026-12") is False
+    assert ledger.settled_total("acct_ALPHA0001", "2026-12") == Decimal("400.00")
+    assert len(ledger.audit_rows()) == 2
 
 
 class _FakeTransaction:
@@ -356,6 +498,9 @@ def test_postgres_credit_ledger_sql_transactions_rollback_and_errors() -> None:
     settlement_uuid = "019b1234-5678-7abc-8def-0123456789ab"
     success_conn = _FakeLedgerConnection(
         step_rows=[
+            None,
+            None,
+            (Decimal("0.00"),),
             (
                 settlement_uuid,
                 "acct_ALPHA0001",
@@ -386,6 +531,7 @@ def test_postgres_credit_ledger_sql_transactions_rollback_and_errors() -> None:
         incident_id="inc_ALPHA0001",
         billing_period="2026-12",
         net_credit_usd=Decimal("400.00"),
+        expected_settled_total_usd=Decimal("0.00"),
         trace_id="trace-pg-1",
         principal_subject="agent-1",
         audit_entry=audit_entry,
@@ -395,10 +541,20 @@ def test_postgres_credit_ledger_sql_transactions_rollback_and_errors() -> None:
     assert success_conn.tx_started == 1
     assert success_conn.tx_committed == 1
     assert success_conn.tx_rolled_back == 0
-    assert len(success_conn.executed) == 2
+    # Advisory lock, duplicate check, settled total, settlement insert, audit insert.
+    assert [sql for sql, _params in success_conn.executed] == [
+        PostgresCreditLedger.LOCK_ACCOUNT_PERIOD_SQL,
+        PostgresCreditLedger.SELECT_IS_SETTLED_SQL,
+        PostgresCreditLedger.SELECT_SETTLED_TOTAL_SQL,
+        PostgresCreditLedger.INSERT_SETTLEMENT_SQL,
+        PostgresCreditLedger.INSERT_AUDIT_LOG_SQL,
+    ]
+    assert success_conn.executed[0][1] == {
+        "lock_key": PostgresCreditLedger.account_period_lock_key("acct_ALPHA0001", "2026-12")
+    }
 
-    # Conflict (ON CONFLICT DO NOTHING -> fetchone() is None) rolls back and skips audit insert.
-    conflict_conn = _FakeLedgerConnection(step_rows=[None])
+    # Already settled (duplicate check under the lock) rolls back before any insert.
+    conflict_conn = _FakeLedgerConnection(step_rows=[None, (1,)])
     with pytest.raises(DuplicateSettlementError):
         PostgresCreditLedger.settle_from_connection(
             conflict_conn,  # type: ignore[arg-type]
@@ -406,17 +562,39 @@ def test_postgres_credit_ledger_sql_transactions_rollback_and_errors() -> None:
             incident_id="inc_ALPHA0001",
             billing_period="2026-12",
             net_credit_usd=Decimal("400.00"),
+            expected_settled_total_usd=Decimal("0.00"),
             trace_id="trace-pg-dup",
             principal_subject="agent-1",
         )
     assert conflict_conn.tx_started == 1
     assert conflict_conn.tx_rolled_back == 1
     assert conflict_conn.tx_committed == 0
-    assert len(conflict_conn.executed) == 1
+    assert len(conflict_conn.executed) == 2
+
+    # Conflict (ON CONFLICT DO NOTHING -> fetchone() is None) rolls back and skips audit insert.
+    backstop_conn = _FakeLedgerConnection(step_rows=[None, None, (Decimal("0.00"),), None])
+    with pytest.raises(DuplicateSettlementError):
+        PostgresCreditLedger.settle_from_connection(
+            backstop_conn,  # type: ignore[arg-type]
+            account_id="acct_ALPHA0001",
+            incident_id="inc_ALPHA0001",
+            billing_period="2026-12",
+            net_credit_usd=Decimal("400.00"),
+            expected_settled_total_usd=Decimal("0.00"),
+            trace_id="trace-pg-dup",
+            principal_subject="agent-1",
+        )
+    assert backstop_conn.tx_started == 1
+    assert backstop_conn.tx_rolled_back == 1
+    assert backstop_conn.tx_committed == 0
+    assert len(backstop_conn.executed) == 4
 
     # Audit insert failure rolls back the entire transaction including settlement.
     audit_fail_conn = _FakeLedgerConnection(
         step_rows=[
+            None,
+            None,
+            {"total_usd": Decimal("0.00")},
             {
                 "settlement_id": settlement_uuid,
                 "account_id": "acct_ALPHA0001",
@@ -427,9 +605,9 @@ def test_postgres_credit_ledger_sql_transactions_rollback_and_errors() -> None:
                 "principal_subject": "agent-1",
                 "approval_id": None,
                 "settled_at": settled_at,
-            }
+            },
         ],
-        step_errors=[None, psycopg.IntegrityError("audit FK failure")],
+        step_errors=[None, None, None, None, psycopg.IntegrityError("audit FK failure")],
     )
     with pytest.raises(CreditLedgerError) as settle_err:
         PostgresCreditLedger.settle_from_connection(
@@ -438,6 +616,7 @@ def test_postgres_credit_ledger_sql_transactions_rollback_and_errors() -> None:
             incident_id="inc_ALPHA0001",
             billing_period="2026-12",
             net_credit_usd=Decimal("400.00"),
+            expected_settled_total_usd=Decimal("0.00"),
             trace_id="trace-pg-fail",
             principal_subject="agent-1",
         )
@@ -448,6 +627,9 @@ def test_postgres_credit_ledger_sql_transactions_rollback_and_errors() -> None:
     # Unexpected audit rowcount rolls back transaction.
     bad_rowcount_conn = _FakeLedgerConnection(
         step_rows=[
+            None,
+            None,
+            (Decimal("0.00"),),
             (
                 settlement_uuid,
                 "acct_ALPHA0001",
@@ -461,7 +643,7 @@ def test_postgres_credit_ledger_sql_transactions_rollback_and_errors() -> None:
             ),
             None,
         ],
-        step_rowcounts=[1, 0],
+        step_rowcounts=[1, 1, 1, 1, 0],
     )
     with pytest.raises(CreditLedgerError):
         PostgresCreditLedger.settle_from_connection(
@@ -470,10 +652,97 @@ def test_postgres_credit_ledger_sql_transactions_rollback_and_errors() -> None:
             incident_id="inc_ALPHA0001",
             billing_period="2026-12",
             net_credit_usd=Decimal("400.00"),
+            expected_settled_total_usd=Decimal("0.00"),
             trace_id="trace-pg-rc",
             principal_subject="agent-1",
         )
     assert bad_rowcount_conn.tx_rolled_back == 1
+
+    # Stale settled total (read under the lock) rolls back before any insert.
+    stale_conn = _FakeLedgerConnection(step_rows=[None, None, (Decimal("400.00"),)])
+    with pytest.raises(StaleSettledTotalError) as stale_exc:
+        PostgresCreditLedger.settle_from_connection(
+            stale_conn,  # type: ignore[arg-type]
+            account_id="acct_ALPHA0001",
+            incident_id="inc_ALPHA0002",
+            billing_period="2026-12",
+            net_credit_usd=Decimal("400.00"),
+            expected_settled_total_usd=Decimal("0.00"),
+            trace_id="trace-pg-stale",
+            principal_subject="agent-1",
+        )
+    assert stale_exc.value.actual_settled_total_usd == Decimal("400.00")
+    assert stale_conn.tx_rolled_back == 1
+    assert stale_conn.tx_committed == 0
+    assert [sql for sql, _params in stale_conn.executed] == [
+        PostgresCreditLedger.LOCK_ACCOUNT_PERIOD_SQL,
+        PostgresCreditLedger.SELECT_IS_SETTLED_SQL,
+        PostgresCreditLedger.SELECT_SETTLED_TOTAL_SQL,
+    ]
+
+    # Duplicate takes precedence over a stale expected total.
+    dup_over_stale_conn = _FakeLedgerConnection(step_rows=[None, (1,), (Decimal("400.00"),)])
+    with pytest.raises(DuplicateSettlementError):
+        PostgresCreditLedger.settle_from_connection(
+            dup_over_stale_conn,  # type: ignore[arg-type]
+            account_id="acct_ALPHA0001",
+            incident_id="inc_ALPHA0001",
+            billing_period="2026-12",
+            net_credit_usd=Decimal("400.00"),
+            expected_settled_total_usd=Decimal("0.00"),
+            trace_id="trace-pg-dup-over-stale",
+            principal_subject="agent-1",
+        )
+    assert len(dup_over_stale_conn.executed) == 2
+
+    # A missing aggregate row is treated as a zero total.
+    empty_total_conn = _FakeLedgerConnection(
+        step_rows=[
+            None,
+            None,
+            None,
+            (
+                settlement_uuid,
+                "acct_ALPHA0001",
+                "inc_ALPHA0001",
+                "2026-12",
+                Decimal("400.00"),
+                "trace-pg-empty",
+                "agent-1",
+                None,
+                settled_at,
+            ),
+            None,
+        ]
+    )
+    assert PostgresCreditLedger.settle_from_connection(
+        empty_total_conn,  # type: ignore[arg-type]
+        account_id="acct_ALPHA0001",
+        incident_id="inc_ALPHA0001",
+        billing_period="2026-12",
+        net_credit_usd=Decimal("400.00"),
+        expected_settled_total_usd=Decimal("0.00"),
+        trace_id="trace-pg-empty",
+        principal_subject="agent-1",
+    ).net_credit_usd == Decimal("400.00")
+
+    # Non-positive amounts are rejected before any statement is executed.
+    for non_positive in (Decimal("0.00"), Decimal("-5.00")):
+        zero_conn = _FakeLedgerConnection()
+        with pytest.raises(CreditLedgerError) as zero_exc:
+            PostgresCreditLedger.settle_from_connection(
+                zero_conn,  # type: ignore[arg-type]
+                account_id="acct_ALPHA0001",
+                incident_id="inc_ALPHA0001",
+                billing_period="2026-12",
+                net_credit_usd=non_positive,
+                expected_settled_total_usd=Decimal("0.00"),
+                trace_id="trace-pg-zero",
+                principal_subject="agent-1",
+            )
+        assert zero_exc.value.code == EngineErrorCode.LEDGER_VALIDATION_ERROR
+        assert zero_conn.executed == []
+        assert zero_conn.tx_started == 0
 
     # Read methods (tuple, mapping, float rejection, and psycopg.connect delegation).
     assert (
@@ -514,6 +783,23 @@ def test_postgres_credit_ledger_sql_transactions_rollback_and_errors() -> None:
         return_value=_FakeLedgerConnection(step_rows=[(Decimal("100.00"),)]),
     ):
         assert pg_ledger.settled_total("acct_ALPHA0001", "2026-12") == Decimal("100.00")
+
+    with (
+        patch(
+            "ast_mcp_guard.ledger.postgres_ledger.psycopg.connect",
+            return_value=_FakeLedgerConnection(step_rows=[None, None, (Decimal("100.00"),)]),
+        ),
+        pytest.raises(StaleSettledTotalError),
+    ):
+        pg_ledger.settle(
+            account_id="acct_ALPHA0001",
+            incident_id="inc_ALPHA0002",
+            billing_period="2026-12",
+            net_credit_usd=Decimal("400.00"),
+            expected_settled_total_usd=Decimal("0.00"),
+            trace_id="trace-pg-instance-stale",
+            principal_subject="agent-1",
+        )
 
 
 class _FailingSettleLedger:
@@ -594,6 +880,174 @@ def test_mcp_server_never_returns_executed_true_when_settle_fails_or_races() -> 
     assert race_sc["outcome"] == "deny"
     assert race_sc["matched_rule_id"] == "duplicate_claim"
     assert race_sc["reason"] == "SLA credit already settled for this incident and billing period."
+
+
+class _RivalSettlesFirstLedger(InMemoryCreditLedger):
+    """Ledger in which another instance settles a rival incident just before our first settle."""
+
+    def __init__(self, rival_net_credit_usd: Decimal) -> None:
+        super().__init__()
+        self._rival_net_credit_usd = rival_net_credit_usd
+        self.settle_calls = 0
+
+    def settle(self, **kwargs: object) -> SettlementResult:
+        self.settle_calls += 1
+        if self.settle_calls == 1:
+            account_id = str(kwargs["account_id"])
+            billing_period = str(kwargs["billing_period"])
+            super().settle(
+                account_id=account_id,
+                incident_id="inc_RIVAL0001",
+                billing_period=billing_period,
+                net_credit_usd=self._rival_net_credit_usd,
+                expected_settled_total_usd=self.settled_total(account_id, billing_period),
+                trace_id="trace-rival",
+                principal_subject="agent-rival",
+            )
+        return super().settle(**kwargs)  # type: ignore[arg-type]
+
+
+class _AlwaysStaleLedger(InMemoryCreditLedger):
+    """Ledger whose settled total always moves between evaluation and settlement."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.settle_calls = 0
+
+    def settle(self, **kwargs: object) -> SettlementResult:
+        self.settle_calls += 1
+        expected = kwargs["expected_settled_total_usd"]
+        assert isinstance(expected, Decimal)
+        raise StaleSettledTotalError(
+            str(kwargs["account_id"]),
+            str(kwargs["billing_period"]),
+            expected,
+            expected + Decimal("0.01"),
+        )
+
+
+def _post_ledger_claim(
+    ledger: InMemoryCreditLedger,
+    trace_id: str,
+) -> tuple[int, dict[str, object]]:
+    signing_key = Ed25519PrivateKey.generate()
+    public_pem = (
+        signing_key.public_key()
+        .public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+        .decode("ascii")
+    )
+    cfg = MCPServerConfig(
+        hmac_secret=SecretStr(secrets.token_hex(32)),
+        oauth_issuer="https://idp.example.test",
+        resource_server_url="http://localhost:8000/mcp",
+        oauth_public_key_pem=public_pem,
+    )
+    period = (datetime.now(UTC) - timedelta(days=2)).strftime("%Y-%m")
+    app = create_app(cfg, facts_provider=_ledger_facts_provider(period), credit_ledger=ledger)
+    with TestClient(app, base_url="http://localhost:8000") as client:
+        resp = client.post(
+            "/mcp",
+            headers=_mcp_call_headers(_mint_test_jwt(signing_key)),
+            json=_mcp_call_body(trace_id, period),
+        )
+    return resp.status_code, resp.json()["result"]
+
+
+def test_mcp_server_re_evaluates_against_the_fresh_total_when_settlement_is_stale() -> None:
+    """A stale settled total triggers re-evaluation: smaller capped credit, or a denial."""
+    period = (datetime.now(UTC) - timedelta(days=2)).strftime("%Y-%m")
+
+    # Invoice 4000.00: 400.00 per incident, cap 1000.00. A rival settles 700.00 first, so the
+    # retry is evaluated against 700.00 and settles only the remaining 300.00.
+    capped_ledger = _RivalSettlesFirstLedger(Decimal("700.00"))
+    status, capped_result = _post_ledger_claim(capped_ledger, "t-stale-capped")
+    assert status == 200
+    capped_sc = capped_result["structuredContent"]
+    assert capped_result["isError"] is False
+    assert capped_sc["executed"] is True
+    assert capped_sc["outcome"] == "allow"
+    assert capped_sc["net_credit_usd"] == "300.00"
+    assert capped_sc["capped"] is True
+    assert capped_ledger.settle_calls == 2
+    assert capped_ledger.settled_total("acct_LEDGER01", period) == Decimal("1000.00")
+    assert [row.net_credit_usd for row in capped_ledger.audit_rows()] == [
+        Decimal("700.00"),
+        Decimal("300.00"),
+    ]
+    assert (
+        json.loads(capped_ledger.audit_rows()[1].evaluation_context_json)[
+            "prior_credits_applied_usd"
+        ]
+        == "700.00"
+    )
+
+    # A rival exhausting the cap turns the retry into a denial without a second settle call.
+    exhausted_ledger = _RivalSettlesFirstLedger(Decimal("1000.00"))
+    status, denied_result = _post_ledger_claim(exhausted_ledger, "t-stale-denied")
+    assert status == 200
+    denied_sc = denied_result["structuredContent"]
+    assert denied_result["isError"] is False
+    assert denied_sc["executed"] is False
+    assert denied_sc["outcome"] == "deny"
+    assert denied_sc["matched_rule_id"] == "monthly_cap_exhausted"
+    assert denied_sc["net_credit_usd"] == "0.00"
+    assert exhausted_ledger.settle_calls == 1
+    assert exhausted_ledger.is_settled("acct_LEDGER01", "inc_LEDGER01", period) is False
+    assert exhausted_ledger.settled_total("acct_LEDGER01", period) == Decimal("1000.00")
+    assert len(exhausted_ledger.audit_rows()) == 1
+
+
+def test_mcp_server_fails_closed_after_bounded_stale_settlement_attempts() -> None:
+    """A total that never stabilizes yields an error result after exactly three attempts."""
+    period = (datetime.now(UTC) - timedelta(days=2)).strftime("%Y-%m")
+    ledger = _AlwaysStaleLedger()
+    status, result = _post_ledger_claim(ledger, "t-always-stale")
+    assert status == 200
+    assert result["isError"] is True
+    assert result["structuredContent"]["error_code"] == "LEDGER_SETTLEMENT_ERROR"
+    assert result["structuredContent"]["details"] == {
+        "attempts": 3,
+        "cause_code": "LEDGER_STALE_TOTAL",
+    }
+    assert result["structuredContent"].get("executed") is not True
+    assert ledger.settle_calls == 3
+    assert GuardMCPServer.MAX_SETTLEMENT_ATTEMPTS == 3
+    assert ledger.is_settled("acct_LEDGER01", "inc_LEDGER01", period) is False
+    assert ledger.audit_rows() == ()
+
+
+def test_mcp_server_denies_breached_claim_when_monthly_cap_is_exhausted() -> None:
+    """An exhausted monthly cap is a denial with numeric detail, never a 0.00 settlement."""
+    period = (datetime.now(UTC) - timedelta(days=2)).strftime("%Y-%m")
+    ledger = InMemoryCreditLedger()
+    ledger.settle(
+        account_id="acct_LEDGER01",
+        incident_id="inc_PRIOR0001",
+        billing_period=period,
+        net_credit_usd=Decimal("1000.00"),
+        expected_settled_total_usd=Decimal("0.00"),
+        trace_id="trace-prior",
+        principal_subject="agent-prior",
+    )
+    status, result = _post_ledger_claim(ledger, "t-cap-exhausted")
+    assert status == 200
+    assert result["isError"] is False
+    sc = result["structuredContent"]
+    assert sc["outcome"] == "deny"
+    assert sc["executed"] is False
+    assert sc["matched_rule_id"] == "monthly_cap_exhausted"
+    assert sc["reason"] == "Monthly SLA credit cap for this billing period is already exhausted."
+    assert sc["matched_tier_id"] == "enterprise_standard_99_00_to_99_95"
+    assert sc["sla_breached"] is True
+    assert sc["gross_credit_usd"] == "400.00"
+    assert sc["net_credit_usd"] == "0.00"
+    assert sc["max_monthly_cap_usd"] == "1000.00"
+    assert sc["remaining_cap_usd"] == "0.00"
+    assert sc["capped"] is True
+    assert sc["requires_human_approval"] is False
+    assert ledger.is_settled("acct_LEDGER01", "inc_LEDGER01", period) is False
+    assert ledger.settled_total("acct_LEDGER01", period) == Decimal("1000.00")
+    assert len(ledger.audit_rows()) == 1
 
 
 def test_server_audit_rule_resolution_separates_fk_rule_id_from_decision_code() -> None:
@@ -677,7 +1131,8 @@ def test_db_00_roles_and_03_ledger_schema_invariants() -> None:
     assert "CREATE TABLE IF NOT EXISTS sla_credit_ledger" in ledger_sql
     assert "DEFAULT uuidv7()" in ledger_sql
     assert "UNIQUE (account_id, incident_id, billing_period)" in ledger_sql
-    assert "NUMERIC(12, 2) NOT NULL CHECK (net_credit_usd >= 0)" in ledger_sql
+    assert "NUMERIC(12, 2) NOT NULL CHECK (net_credit_usd > 0)" in ledger_sql
+    assert "CHECK (net_credit_usd >= 0)" not in ledger_sql
     assert "ON DELETE RESTRICT" in ledger_sql
     assert "ON UPDATE RESTRICT" in ledger_sql
     assert "BEFORE UPDATE OR DELETE ON sla_credit_ledger" in ledger_sql

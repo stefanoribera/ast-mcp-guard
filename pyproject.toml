@@ -40,6 +40,9 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 strict_markers = true
 strict_config = true
+markers = [
+    "postgres: real-PostgreSQL integration test; needs AST_MCP_GUARD_TEST_POSTGRES_ADMIN_DSN",
+]
 
 [tool.coverage.run]
 source = ["ast_mcp_guard"]

@@ -58,6 +58,7 @@ from ast_mcp_guard.ledger import (
     InMemoryCreditLedger,
     PostgresCreditLedger,
     SettlementResult,
+    StaleSettledTotalError,
 )
 from ast_mcp_guard.mcp.approval_gate import (
     ApprovalGate,
@@ -88,6 +89,7 @@ class GuardMCPServer:
     DUPLICATE_CLAIM_REASON: ClassVar[str] = (
         "SLA credit already settled for this incident and billing period."
     )
+    MAX_SETTLEMENT_ATTEMPTS: ClassVar[int] = 3
 
     def __init__(
         self,
@@ -387,6 +389,29 @@ class GuardMCPServer:
             data={"code": str(MCPGuardErrorCode.FACTS_NOT_FOUND)},
         )
 
+    @staticmethod
+    def _build_eval_context(
+        *,
+        incident_verified: bool,
+        outage_cause: str,
+        account_status: str,
+        claim_age_days: int,
+        service_tier: str,
+        monthly_invoice_usd: Decimal,
+        observed_uptime_pct: Decimal | None,
+        prior_credits_usd: Decimal,
+    ) -> dict[str, object]:
+        return {
+            "incident_verified": incident_verified,
+            "outage_cause": outage_cause,
+            "account_status": account_status,
+            "claim_age_days": claim_age_days,
+            "service_tier": service_tier,
+            "monthly_invoice_usd": monthly_invoice_usd,
+            "observed_uptime_pct": observed_uptime_pct,
+            "prior_credits_applied_usd": prior_credits_usd,
+        }
+
     def _execute_evaluate_sla_credit(
         self,
         *,
@@ -440,96 +465,117 @@ class GuardMCPServer:
                 approval_id=request_state,
             )
 
-        if self._credit_ledger.is_settled(
-            account.account_id,
-            incident.incident_id,
-            args.billing_period,
-        ):
-            return self._build_duplicate_claim_result(
+        for _attempt in range(self.MAX_SETTLEMENT_ATTEMPTS):
+            if self._credit_ledger.is_settled(
+                account.account_id,
+                incident.incident_id,
+                args.billing_period,
+            ):
+                return self._build_duplicate_claim_result(
+                    trace_id=args.trace_id,
+                    step_status=step_status,
+                    observed_uptime_pct=observed_uptime_pct,
+                )
+
+            prior_credits_usd = self._credit_ledger.settled_total(
+                account.account_id,
+                args.billing_period,
+            )
+
+            eval_context = self._build_eval_context(
+                incident_verified=incident.verified,
+                outage_cause=incident.cause.value,
+                account_status=account.status.value,
+                claim_age_days=claim_age_days,
+                service_tier=account.service_tier,
+                monthly_invoice_usd=invoice.amount_usd,
+                observed_uptime_pct=observed_uptime_pct,
+                prior_credits_usd=prior_credits_usd,
+            )
+
+            decision = self._policy_store.evaluate_claim(
+                policy_id=self._config.default_policy_id,
+                context=eval_context,
+                claimed_credit_usd=args.claimed_credit_usd,
+            )
+
+            if self._approval_gate.requires_approval(decision):
+                record = ApprovalRecord(
+                    approval_id=str(uuid.uuid7()),
+                    tenant_id=principal.tenant_id,
+                    requester_subject=principal.subject,
+                    requester_client_id=principal.client_id,
+                    tool_name=self.TOOL_EVALUATE_SLA_CREDIT,
+                    arguments_sha256=args_sha256,
+                    account_id=account.account_id,
+                    incident_id=incident.incident_id,
+                    billing_period=args.billing_period,
+                    policy_id=decision.policy_id,
+                    policy_version=decision.policy_version,
+                    net_credit_usd=decision.net_credit_usd,
+                    status=ApprovalStatus.PENDING,
+                    approver_subject=None,
+                    reason=None,
+                    created_at=now_utc,
+                    expires_at=now_utc + timedelta(seconds=self._config.approval_ttl_seconds),
+                    decided_at=None,
+                )
+                try:
+                    opened = self._approval_repository.open_claim_approval(record)
+                except ApprovalConflictError as exc:
+                    raise MCPError(
+                        code=INVALID_PARAMS,
+                        message="An approval for this claim is already in progress",
+                        data={"code": str(MCPGuardErrorCode.APPROVAL_ALREADY_PENDING)},
+                    ) from exc
+                return self._approval_gate.build_input_required_result(
+                    approval_id=opened.approval_id,
+                    decision=decision,
+                )
+
+            if input_responses is not None:
+                raise ApprovalResponseInvalidError(
+                    MCPGuardErrorCode.APPROVAL_RESPONSE_INVALID,
+                    "Unexpected inputResponses for claim not requiring approval",
+                )
+
+            if decision.outcome == PolicyDecisionOutcome.ALLOW:
+                try:
+                    return self._settle_and_build_allow_result(
+                        principal=principal,
+                        args=args,
+                        step_status=step_status,
+                        decision=decision,
+                        eval_context=eval_context,
+                        expected_settled_total_usd=prior_credits_usd,
+                        observed_uptime_pct=observed_uptime_pct,
+                        approval_id=None,
+                        approver_id=None,
+                        approval_verified=False,
+                    )
+                except StaleSettledTotalError:
+                    continue
+
+            payload = self._build_decision_payload(
                 trace_id=args.trace_id,
                 step_status=step_status,
-                observed_uptime_pct=observed_uptime_pct,
-            )
-
-        prior_credits_usd = self._credit_ledger.settled_total(
-            account.account_id,
-            args.billing_period,
-        )
-
-        eval_context: dict[str, object] = {
-            "incident_verified": incident.verified,
-            "outage_cause": incident.cause.value,
-            "account_status": account.status.value,
-            "claim_age_days": claim_age_days,
-            "service_tier": account.service_tier,
-            "monthly_invoice_usd": invoice.amount_usd,
-            "observed_uptime_pct": observed_uptime_pct,
-            "prior_credits_applied_usd": prior_credits_usd,
-        }
-
-        decision = self._policy_store.evaluate_claim(
-            policy_id=self._config.default_policy_id,
-            context=eval_context,
-            claimed_credit_usd=args.claimed_credit_usd,
-        )
-
-        if self._approval_gate.requires_approval(decision):
-            record = ApprovalRecord(
-                approval_id=str(uuid.uuid7()),
-                tenant_id=principal.tenant_id,
-                requester_subject=principal.subject,
-                requester_client_id=principal.client_id,
-                tool_name=self.TOOL_EVALUATE_SLA_CREDIT,
-                arguments_sha256=args_sha256,
-                account_id=account.account_id,
-                incident_id=incident.incident_id,
-                billing_period=args.billing_period,
-                policy_id=decision.policy_id,
-                policy_version=decision.policy_version,
-                net_credit_usd=decision.net_credit_usd,
-                status=ApprovalStatus.PENDING,
-                approver_subject=None,
-                reason=None,
-                created_at=now_utc,
-                expires_at=now_utc + timedelta(seconds=self._config.approval_ttl_seconds),
-                decided_at=None,
-            )
-            created = self._approval_repository.create(record)
-            return self._approval_gate.build_input_required_result(
-                approval_id=created.approval_id,
                 decision=decision,
-            )
-
-        if input_responses is not None:
-            raise ApprovalResponseInvalidError(
-                MCPGuardErrorCode.APPROVAL_RESPONSE_INVALID,
-                "Unexpected inputResponses for claim not requiring approval",
-            )
-
-        if decision.outcome == PolicyDecisionOutcome.ALLOW:
-            return self._settle_and_build_allow_result(
-                principal=principal,
-                args=args,
-                step_status=step_status,
-                decision=decision,
-                eval_context=eval_context,
                 observed_uptime_pct=observed_uptime_pct,
-                approval_id=None,
-                approver_id=None,
-                approval_verified=False,
+                settlement=None,
+            )
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
+                structured_content=payload,
+                is_error=False,
             )
 
-        payload = self._build_decision_payload(
-            trace_id=args.trace_id,
-            step_status=step_status,
-            decision=decision,
-            observed_uptime_pct=observed_uptime_pct,
-            settlement=None,
-        )
-        return types.CallToolResult(
-            content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
-            structured_content=payload,
-            is_error=False,
+        raise CreditLedgerError(
+            EngineErrorCode.LEDGER_SETTLEMENT_ERROR,
+            "Settled total kept changing during settlement; no credit was issued",
+            {
+                "attempts": self.MAX_SETTLEMENT_ATTEMPTS,
+                "cause_code": str(EngineErrorCode.LEDGER_STALE_TOTAL),
+            },
         )
 
     def _handle_retried_approval_request(
@@ -584,75 +630,91 @@ class GuardMCPServer:
                 data={"code": str(MCPGuardErrorCode.APPROVAL_EXPIRED)},
             )
 
-        if self._credit_ledger.is_settled(account_id, incident_id, args.billing_period):
-            return self._build_duplicate_claim_result(
-                trace_id=args.trace_id,
-                step_status=step_status,
+        for _attempt in range(self.MAX_SETTLEMENT_ATTEMPTS):
+            if self._credit_ledger.is_settled(account_id, incident_id, args.billing_period):
+                return self._build_duplicate_claim_result(
+                    trace_id=args.trace_id,
+                    step_status=step_status,
+                    observed_uptime_pct=observed_uptime_pct,
+                )
+
+            prior_credits_usd = self._credit_ledger.settled_total(account_id, args.billing_period)
+            eval_context = self._build_eval_context(
+                incident_verified=incident_verified,
+                outage_cause=outage_cause,
+                account_status=account_status,
+                claim_age_days=claim_age_days,
+                service_tier=service_tier,
+                monthly_invoice_usd=monthly_invoice_usd,
                 observed_uptime_pct=observed_uptime_pct,
+                prior_credits_usd=prior_credits_usd,
+            )
+            decision = self._policy_store.evaluate_claim(
+                policy_id=self._config.default_policy_id,
+                context=eval_context,
+                claimed_credit_usd=args.claimed_credit_usd,
             )
 
-        prior_credits_usd = self._credit_ledger.settled_total(account_id, args.billing_period)
-        eval_context: dict[str, object] = {
-            "incident_verified": incident_verified,
-            "outage_cause": outage_cause,
-            "account_status": account_status,
-            "claim_age_days": claim_age_days,
-            "service_tier": service_tier,
-            "monthly_invoice_usd": monthly_invoice_usd,
-            "observed_uptime_pct": observed_uptime_pct,
-            "prior_credits_applied_usd": prior_credits_usd,
-        }
-        decision = self._policy_store.evaluate_claim(
-            policy_id=self._config.default_policy_id,
-            context=eval_context,
-            claimed_credit_usd=args.claimed_credit_usd,
-        )
+            if (
+                not self._approval_gate.requires_approval(decision)
+                or record.policy_id != decision.policy_id
+                or record.policy_version != decision.policy_version
+                or record.net_credit_usd != decision.net_credit_usd
+            ):
+                raise MCPError(
+                    code=INVALID_PARAMS,
+                    message="Approval state does not match current policy decision",
+                    data={"code": str(MCPGuardErrorCode.APPROVAL_INVALID)},
+                )
 
-        if (
-            not self._approval_gate.requires_approval(decision)
-            or record.policy_id != decision.policy_id
-            or record.policy_version != decision.policy_version
-            or record.net_credit_usd != decision.net_credit_usd
-        ):
-            raise MCPError(
-                code=INVALID_PARAMS,
-                message="Approval state does not match current policy decision",
-                data={"code": str(MCPGuardErrorCode.APPROVAL_INVALID)},
-            )
+            if record.status == ApprovalStatus.PENDING:
+                return self._approval_gate.build_input_required_result(
+                    approval_id=record.approval_id,
+                    decision=decision,
+                )
 
-        if record.status == ApprovalStatus.PENDING:
-            return self._approval_gate.build_input_required_result(
-                approval_id=record.approval_id,
-                decision=decision,
-            )
+            if record.status == ApprovalStatus.DECLINED:
+                decline_reason = record.reason or "Human approver declined SLA credit issuance."
+                payload = self._build_decision_payload(
+                    trace_id=args.trace_id,
+                    step_status=step_status,
+                    decision=decision,
+                    observed_uptime_pct=observed_uptime_pct,
+                    settlement=None,
+                    outcome_override=PolicyDecisionOutcome.DENY,
+                    reason_override=decline_reason,
+                    approver_id=record.approver_subject,
+                    approval_verified=True,
+                )
+                return types.CallToolResult(
+                    content=[
+                        types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))
+                    ],
+                    structured_content=payload,
+                    is_error=False,
+                )
 
-        if record.status == ApprovalStatus.DECLINED:
-            decline_reason = record.reason or "Human approver declined SLA credit issuance."
-            payload = self._build_decision_payload(
-                trace_id=args.trace_id,
-                step_status=step_status,
-                decision=decision,
-                observed_uptime_pct=observed_uptime_pct,
-                settlement=None,
-                outcome_override=PolicyDecisionOutcome.DENY,
-                reason_override=decline_reason,
-                approver_id=record.approver_subject,
-                approval_verified=True,
-            )
-            return types.CallToolResult(
-                content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
-                structured_content=payload,
-                is_error=False,
-            )
+            try:
+                return self._consume_and_settle_approved(
+                    principal=principal,
+                    args=args,
+                    step_status=step_status,
+                    decision=decision,
+                    eval_context=eval_context,
+                    expected_settled_total_usd=prior_credits_usd,
+                    observed_uptime_pct=observed_uptime_pct,
+                    record=record,
+                )
+            except StaleSettledTotalError:
+                continue
 
-        return self._consume_and_settle_approved(
-            principal=principal,
-            args=args,
-            step_status=step_status,
-            decision=decision,
-            eval_context=eval_context,
-            observed_uptime_pct=observed_uptime_pct,
-            record=record,
+        raise CreditLedgerError(
+            EngineErrorCode.LEDGER_SETTLEMENT_ERROR,
+            "Settled total kept changing during settlement; no credit was issued",
+            {
+                "attempts": self.MAX_SETTLEMENT_ATTEMPTS,
+                "cause_code": str(EngineErrorCode.LEDGER_STALE_TOTAL),
+            },
         )
 
     def _consume_and_settle_approved(
@@ -663,6 +725,7 @@ class GuardMCPServer:
         step_status: StepBudgetStatus,
         decision: PolicyEvaluationDecision,
         eval_context: Mapping[str, object],
+        expected_settled_total_usd: Decimal,
         observed_uptime_pct: Decimal | None,
         record: ApprovalRecord,
     ) -> types.CallToolResult:
@@ -700,6 +763,7 @@ class GuardMCPServer:
                 incident_id=args.incident_id,
                 billing_period=args.billing_period,
                 net_credit_usd=decision.net_credit_usd,
+                expected_settled_total_usd=expected_settled_total_usd,
                 trace_id=args.trace_id,
                 principal_subject=principal.subject,
                 audit_entry=audit_entry,
@@ -804,6 +868,7 @@ class GuardMCPServer:
         step_status: StepBudgetStatus,
         decision: PolicyEvaluationDecision,
         eval_context: Mapping[str, object],
+        expected_settled_total_usd: Decimal,
         observed_uptime_pct: Decimal | None,
         approval_id: str | None,
         approver_id: str | None,
@@ -841,6 +906,7 @@ class GuardMCPServer:
                 incident_id=args.incident_id,
                 billing_period=args.billing_period,
                 net_credit_usd=decision.net_credit_usd,
+                expected_settled_total_usd=expected_settled_total_usd,
                 trace_id=args.trace_id,
                 principal_subject=principal.subject,
                 approval_id=approval_id,

@@ -330,3 +330,75 @@ def test_policy_store_end_to_end_finops_sla_v1() -> None:
             claimed_credit_usd="250.00",
         )
     assert mismatch_exc.value.code == EngineErrorCode.NUMERIC_CLAIM_MISMATCH
+
+
+def test_policy_store_denies_zero_net_credit_with_computed_numeric_fields() -> None:
+    """Verify an exhausted cap or a zero credit is a DENY carrying the computed amounts."""
+    from pathlib import Path
+
+    from ast_mcp_guard.engine.policy_store import PolicyDecisionOutcome, PolicyStore
+
+    policy_path = Path(__file__).resolve().parents[1] / "policies" / "finops_sla_v1.json"
+    store = PolicyStore.from_file(policy_path)
+    # enterprise_critical, 99.95 % uptime: 10 % of the invoice, capped at 30 % per month.
+    base_context: dict[str, object] = {
+        "incident_verified": True,
+        "outage_cause": "provider_region_outage",
+        "account_status": "active",
+        "claim_age_days": 5,
+        "service_tier": "enterprise_critical",
+        "observed_uptime_pct": Decimal("99.95"),
+        "monthly_invoice_usd": Decimal("2000.00"),
+    }
+
+    for prior_credits in (Decimal("600.00"), Decimal("750.00")):
+        exhausted = store.evaluate_claim(
+            "finops_sla_v1",
+            {**base_context, "prior_credits_applied_usd": prior_credits},
+            claimed_credit_usd="0.00",
+        )
+        assert exhausted.outcome == PolicyDecisionOutcome.DENY
+        assert exhausted.matched_rule_id == "monthly_cap_exhausted"
+        assert exhausted.reason == (
+            "Monthly SLA credit cap for this billing period is already exhausted."
+        )
+        assert exhausted.matched_tier_id == "enterprise_critical_99_90_to_99_99"
+        assert exhausted.sla_breached is True
+        assert exhausted.gross_credit_usd == Decimal("200.00")
+        assert exhausted.net_credit_usd == Decimal("0.00")
+        assert exhausted.max_monthly_cap_usd == Decimal("600.00")
+        assert exhausted.remaining_cap_usd == Decimal("0.00")
+        assert exhausted.capped is True
+        assert exhausted.requires_human_approval is False
+
+    # One cent of remaining cap is still a (capped) allow, not a denial.
+    last_cent = store.evaluate_claim(
+        "finops_sla_v1",
+        {**base_context, "prior_credits_applied_usd": Decimal("599.99")},
+    )
+    assert last_cent.outcome == PolicyDecisionOutcome.ALLOW
+    assert last_cent.net_credit_usd == Decimal("0.01")
+    assert last_cent.capped is True
+
+    # A zero gross credit is denied with its own synthetic rule ID.
+    zero_gross = store.evaluate_claim(
+        "finops_sla_v1",
+        {**base_context, "monthly_invoice_usd": Decimal("0.00")},
+    )
+    assert zero_gross.outcome == PolicyDecisionOutcome.DENY
+    assert zero_gross.matched_rule_id == "zero_credit_amount"
+    assert zero_gross.reason == "Computed SLA credit is zero."
+    assert zero_gross.matched_tier_id == "enterprise_critical_99_90_to_99_99"
+    assert zero_gross.sla_breached is True
+    assert zero_gross.gross_credit_usd == Decimal("0.00")
+    assert zero_gross.net_credit_usd == Decimal("0.00")
+    assert zero_gross.capped is False
+
+    # The claimed amount is still verified before the denial is returned.
+    with pytest.raises(NumericVerificationError) as mismatch_exc:
+        store.evaluate_claim(
+            "finops_sla_v1",
+            {**base_context, "prior_credits_applied_usd": Decimal("600.00")},
+            claimed_credit_usd="200.00",
+        )
+    assert mismatch_exc.value.code == EngineErrorCode.NUMERIC_CLAIM_MISMATCH

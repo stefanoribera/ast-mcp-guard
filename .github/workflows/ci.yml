@@ -38,3 +38,39 @@ jobs:
 
       - name: Run 30-case Pass^5 replay evaluation suite
         run: uv run python -m ast_mcp_guard.evals.runner --mode replay
+
+  postgres-integration:
+    name: Real-PostgreSQL Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: ci-${{ github.run_id }}-${{ github.run_attempt }}
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Install pinned Python
+        run: uv python install
+
+      - name: Sync locked dev environment
+        run: uv sync --locked --dev
+
+      - name: Run PostgreSQL 18 integration tests
+        env:
+          AST_MCP_GUARD_TEST_POSTGRES_ADMIN_DSN: postgresql://postgres:ci-${{ github.run_id }}-${{ github.run_attempt }}@localhost:5432/postgres
+        run: uv run pytest tests/integration -m postgres

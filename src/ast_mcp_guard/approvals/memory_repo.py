@@ -28,18 +28,58 @@ class InMemoryApprovalRepository:
         self._lock = threading.Lock()
         self._records: dict[str, ApprovalRecord] = {}
 
+    def _live_claim_approval_locked(self, record: ApprovalRecord) -> ApprovalRecord | None:
+        claim = (record.account_id, record.incident_id, record.billing_period)
+        now_utc = self._now_fn().astimezone(UTC)
+        live: ApprovalRecord | None = None
+        for approval_id, existing in list(self._records.items()):
+            if (existing.account_id, existing.incident_id, existing.billing_period) != claim:
+                continue
+            if existing.status not in ApprovalValidator.LIVE_STATUSES:
+                continue
+            if now_utc >= existing.expires_at:
+                self._records[approval_id] = replace(existing, status=ApprovalStatus.EXPIRED)
+                continue
+            live = existing
+        return live
+
+    def _insert_locked(self, validated: ApprovalRecord) -> ApprovalRecord:
+        if validated.approval_id in self._records:
+            raise ApprovalConflictError(
+                validated.approval_id,
+                "Approval ID already exists",
+                current_status=self._records[validated.approval_id].status,
+            )
+        self._records[validated.approval_id] = validated
+        return validated
+
     def create(self, record: ApprovalRecord) -> ApprovalRecord:
-        """Persist a new pending approval record after strict validation."""
+        """Persist a new pending approval record unless the claim has a live approval."""
         validated = ApprovalValidator.validate_new_record(record)
         with self._lock:
-            if validated.approval_id in self._records:
+            live = self._live_claim_approval_locked(validated)
+            if live is not None:
                 raise ApprovalConflictError(
                     validated.approval_id,
-                    "Approval ID already exists",
-                    current_status=self._records[validated.approval_id].status,
+                    "A live approval already exists for this claim",
+                    current_status=live.status,
                 )
-            self._records[validated.approval_id] = validated
-            return validated
+            return self._insert_locked(validated)
+
+    def open_claim_approval(self, record: ApprovalRecord) -> ApprovalRecord:
+        """Return the identical live approval of the claim, or persist record as the only one."""
+        validated = ApprovalValidator.validate_new_record(record)
+        with self._lock:
+            live = self._live_claim_approval_locked(validated)
+            if live is None:
+                return self._insert_locked(validated)
+            if ApprovalValidator.is_same_claim_request(live, validated):
+                return live
+            raise ApprovalConflictError(
+                validated.approval_id,
+                "A different live approval already exists for this claim",
+                current_status=live.status,
+            )
 
     def get(self, approval_id: str) -> ApprovalRecord | None:
         """Fetch an approval record by UUID string, returning None for unknown or invalid IDs."""
@@ -159,6 +199,7 @@ class InMemoryApprovalRepository:
         incident_id: str,
         billing_period: str,
         net_credit_usd: Decimal,
+        expected_settled_total_usd: Decimal,
         trace_id: str,
         principal_subject: str,
         audit_entry: AuditLogEntry | None = None,
@@ -172,6 +213,7 @@ class InMemoryApprovalRepository:
                 incident_id=incident_id,
                 billing_period=billing_period,
                 net_credit_usd=net_credit_usd,
+                expected_settled_total_usd=expected_settled_total_usd,
                 trace_id=trace_id,
                 principal_subject=principal_subject,
                 approval_id=consumed.approval_id,

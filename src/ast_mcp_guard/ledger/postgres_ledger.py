@@ -14,6 +14,7 @@ from ast_mcp_guard.ledger.ports import (
     DuplicateSettlementError,
     LedgerValidator,
     SettlementResult,
+    StaleSettledTotalError,
 )
 
 
@@ -34,6 +35,10 @@ SELECT COALESCE(SUM(net_credit_usd), 0.00) AS total_usd
 FROM sla_credit_ledger
 WHERE account_id = %(account_id)s
   AND billing_period = %(billing_period)s;
+""".strip()
+
+    LOCK_ACCOUNT_PERIOD_SQL: ClassVar[str] = """
+SELECT pg_advisory_xact_lock(hashtextextended(%(lock_key)s, 0));
 """.strip()
 
     INSERT_SETTLEMENT_SQL: ClassVar[str] = """
@@ -186,6 +191,11 @@ INSERT INTO execution_audit_log (
             "Database settlement_id must be a UUID or UUID string",
         )
 
+    @staticmethod
+    def account_period_lock_key(account_id: str, billing_period: str) -> str:
+        """Return the advisory lock key serializing settlements of (account_id, billing_period)."""
+        return f"sla_credit_ledger:{len(account_id)}:{account_id}:{billing_period}"
+
     @classmethod
     def is_settled_from_connection(
         cls,
@@ -251,20 +261,33 @@ INSERT INTO execution_audit_log (
         incident_id: str,
         billing_period: str,
         net_credit_usd: Decimal,
+        expected_settled_total_usd: Decimal,
         trace_id: str,
         principal_subject: str,
         approval_id: str | None = None,
         audit_entry: AuditLogEntry | None = None,
         default_scope_id: str = "finops_sla_v1",
     ) -> SettlementResult:
-        """Atomically insert settlement + audit row in one transaction via conn."""
+        """Atomically insert settlement + audit row in one transaction via conn.
+
+        The transaction first takes an advisory lock on (account_id, billing_period), so the
+        duplicate check, the settled-total comparison, and the insert cannot interleave with
+        another settlement of the same account and billing period.
+        """
         acct = LedgerValidator.require_non_empty_str(account_id, "account_id")
         inc = LedgerValidator.require_non_empty_str(incident_id, "incident_id")
         period = LedgerValidator.require_non_empty_str(billing_period, "billing_period")
         trace = LedgerValidator.require_non_empty_str(trace_id, "trace_id")
         subject = LedgerValidator.require_non_empty_str(principal_subject, "principal_subject")
         approval = LedgerValidator.validate_optional_str(approval_id, "approval_id")
-        quantized_net = LedgerValidator.validate_usd_amount(net_credit_usd, "net_credit_usd")
+        quantized_net = LedgerValidator.validate_settlement_amount(
+            net_credit_usd,
+            "net_credit_usd",
+        )
+        expected_total = LedgerValidator.validate_usd_amount(
+            expected_settled_total_usd,
+            "expected_settled_total_usd",
+        )
         normalized_audit = LedgerValidator.normalize_audit_entry(
             audit_entry,
             default_scope_id=default_scope_id,
@@ -290,6 +313,33 @@ INSERT INTO execution_audit_log (
         )
         try:
             with conn.transaction(), conn.cursor() as cur:
+                cur.execute(
+                    cls.LOCK_ACCOUNT_PERIOD_SQL,
+                    {"lock_key": cls.account_period_lock_key(acct, period)},
+                )
+                cur.execute(
+                    cls.SELECT_IS_SETTLED_SQL,
+                    {"account_id": acct, "incident_id": inc, "billing_period": period},
+                )
+                if cur.fetchone() is not None:
+                    raise DuplicateSettlementError(acct, inc, period)
+
+                cur.execute(
+                    cls.SELECT_SETTLED_TOTAL_SQL,
+                    {"account_id": acct, "billing_period": period},
+                )
+                total_row = cur.fetchone()
+                current_total = (
+                    LedgerValidator.validate_usd_amount(
+                        cls._coerce_row_mapping(total_row, ("total_usd",))["total_usd"],
+                        "total_usd",
+                    )
+                    if total_row is not None
+                    else LedgerValidator.ZERO_USD
+                )
+                if current_total != expected_total:
+                    raise StaleSettledTotalError(acct, period, expected_total, current_total)
+
                 cur.execute(
                     cls.INSERT_SETTLEMENT_SQL,
                     {
@@ -355,7 +405,7 @@ INSERT INTO execution_audit_log (
                         {"rowcount": cur.rowcount},
                     )
                 return settlement
-        except DuplicateSettlementError, CreditLedgerError:
+        except DuplicateSettlementError, StaleSettledTotalError, CreditLedgerError:
             raise
         except psycopg.Error as exc:
             raise CreditLedgerError(
@@ -366,7 +416,7 @@ INSERT INTO execution_audit_log (
 
     def _connect(self) -> psycopg.Connection[object]:
         try:
-            return psycopg.connect(
+            conn = psycopg.connect(
                 self._dsn,
                 connect_timeout=self._connect_timeout,
                 autocommit=True,
@@ -377,6 +427,9 @@ INSERT INTO execution_audit_log (
                 "Failed to connect to PostgreSQL ledger",
                 {"error_type": type(exc).__name__},
             ) from exc
+        # Advisory locks need a fresh snapshot per statement, whatever the server default is.
+        conn.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+        return conn
 
     def is_settled(self, account_id: str, incident_id: str, billing_period: str) -> bool:
         """Return True if (account_id, incident_id, billing_period) has already settled."""
@@ -395,6 +448,7 @@ INSERT INTO execution_audit_log (
         incident_id: str,
         billing_period: str,
         net_credit_usd: Decimal,
+        expected_settled_total_usd: Decimal,
         trace_id: str,
         principal_subject: str,
         approval_id: str | None = None,
@@ -408,6 +462,7 @@ INSERT INTO execution_audit_log (
                 incident_id=incident_id,
                 billing_period=billing_period,
                 net_credit_usd=net_credit_usd,
+                expected_settled_total_usd=expected_settled_total_usd,
                 trace_id=trace_id,
                 principal_subject=principal_subject,
                 approval_id=approval_id,

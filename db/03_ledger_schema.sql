@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS sla_credit_ledger (
     account_id TEXT NOT NULL CHECK (account_id ~ '^acct_[A-Za-z0-9]{8,32}$'),
     incident_id TEXT NOT NULL CHECK (incident_id ~ '^inc_[A-Za-z0-9]{8,32}$'),
     billing_period TEXT NOT NULL CHECK (billing_period ~ '^\d{4}-(0[1-9]|1[0-2])$'),
-    net_credit_usd NUMERIC(12, 2) NOT NULL CHECK (net_credit_usd >= 0),
+    net_credit_usd NUMERIC(12, 2) NOT NULL CHECK (net_credit_usd > 0),
     trace_id TEXT NOT NULL CHECK (btrim(trace_id) <> ''),
     principal_subject TEXT NOT NULL CHECK (btrim(principal_subject) <> ''),
     approval_id TEXT NULL CHECK (approval_id IS NULL OR btrim(approval_id) <> ''),

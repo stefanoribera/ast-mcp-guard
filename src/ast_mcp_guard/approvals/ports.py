@@ -11,7 +11,20 @@ class ApprovalRepository(Protocol):
     """Atomic lifecycle repository for out-of-band human approvals."""
 
     def create(self, record: ApprovalRecord) -> ApprovalRecord:
-        """Persist a new pending ApprovalRecord and return the stored record."""
+        """Persist a new pending ApprovalRecord and return the stored record.
+
+        Raises ApprovalConflictError if the claim already has a live approval.
+        """
+        ...
+
+    def open_claim_approval(self, record: ApprovalRecord) -> ApprovalRecord:
+        """Atomically open the single live approval for the claim of record.
+
+        A live approval is pending or approved and not past expires_at; at most one exists
+        per (account_id, incident_id, billing_period). Live approvals past expires_at are
+        first moved to expired. An identical live approval is returned unchanged, a differing
+        one raises ApprovalConflictError, otherwise record is persisted and returned.
+        """
         ...
 
     def get(self, approval_id: str) -> ApprovalRecord | None:
@@ -42,9 +55,14 @@ class ApprovalRepository(Protocol):
         incident_id: str,
         billing_period: str,
         net_credit_usd: Decimal,
+        expected_settled_total_usd: Decimal,
         trace_id: str,
         principal_subject: str,
         audit_entry: AuditLogEntry | None = None,
     ) -> tuple[ApprovalRecord, SettlementResult]:
-        """Atomically consume the approval and settle the credit ledger in one unit of work."""
+        """Atomically consume the approval and settle the credit ledger in one unit of work.
+
+        The approval stays approved if the ledger raises DuplicateSettlementError or
+        StaleSettledTotalError.
+        """
         ...

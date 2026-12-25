@@ -561,6 +561,28 @@ WHERE ps.scope_id = %(policy_id)s
                 credit_result.net_credit_usd,
             )
 
+        if credit_result.net_credit_usd <= self._verifier.ZERO_USD:
+            cap_exhausted = credit_result.gross_credit_usd > self._verifier.ZERO_USD
+            return PolicyEvaluationDecision(
+                policy_id=policy.policy_id,
+                policy_version=policy.version,
+                outcome=PolicyDecisionOutcome.DENY,
+                reason=(
+                    "Monthly SLA credit cap for this billing period is already exhausted."
+                    if cap_exhausted
+                    else "Computed SLA credit is zero."
+                ),
+                matched_rule_id="monthly_cap_exhausted" if cap_exhausted else "zero_credit_amount",
+                matched_tier_id=matched_tier.tier_id,
+                sla_breached=credit_result.sla_breached,
+                gross_credit_usd=credit_result.gross_credit_usd,
+                net_credit_usd=credit_result.net_credit_usd,
+                max_monthly_cap_usd=credit_result.max_monthly_cap_usd,
+                remaining_cap_usd=credit_result.remaining_cap_usd,
+                capped=credit_result.capped,
+                requires_human_approval=False,
+            )
+
         escalation_context: dict[str, object] = {
             **context,
             "net_credit_usd": credit_result.net_credit_usd,

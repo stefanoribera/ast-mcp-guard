@@ -67,6 +67,10 @@ CREATE INDEX IF NOT EXISTS idx_approvals_tenant_status
 CREATE INDEX IF NOT EXISTS idx_approvals_claim_tuple
     ON approvals (account_id, incident_id, billing_period);
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_approvals_live_claim
+    ON approvals (account_id, incident_id, billing_period)
+    WHERE status IN ('pending', 'approved');
+
 CREATE OR REPLACE FUNCTION enforce_approvals_lifecycle()
 RETURNS TRIGGER
 LANGUAGE plpgsql

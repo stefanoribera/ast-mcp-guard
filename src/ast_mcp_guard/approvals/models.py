@@ -101,6 +101,9 @@ class ApprovalValidator:
     """Fail-closed validation and argument-digest helpers for ApprovalRepository."""
 
     SHA256_HEX_RE: ClassVar[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
+    LIVE_STATUSES: ClassVar[frozenset[ApprovalStatus]] = frozenset(
+        {ApprovalStatus.PENDING, ApprovalStatus.APPROVED}
+    )
     ZERO_USD: ClassVar[Decimal] = Decimal("0.00")
     MAX_NUMERIC_12_2_USD: ClassVar[Decimal] = Decimal("9999999999.99")
 
@@ -115,6 +118,20 @@ class ApprovalValidator:
             allow_nan=False,
         )
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def is_same_claim_request(existing: ApprovalRecord, candidate: ApprovalRecord) -> bool:
+        """Return True if candidate re-requests exactly the approval that existing records."""
+        return (
+            existing.tenant_id == candidate.tenant_id
+            and existing.requester_subject == candidate.requester_subject
+            and existing.requester_client_id == candidate.requester_client_id
+            and existing.tool_name == candidate.tool_name
+            and existing.arguments_sha256 == candidate.arguments_sha256
+            and existing.policy_id == candidate.policy_id
+            and existing.policy_version == candidate.policy_version
+            and existing.net_credit_usd == candidate.net_credit_usd
+        )
 
     @staticmethod
     def require_uuid_str(value: object, field_name: str) -> str:

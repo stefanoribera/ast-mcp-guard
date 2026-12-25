@@ -188,6 +188,48 @@ RETURNING
     decided_at;
 """.strip()
 
+    LOCK_CLAIM_SQL: ClassVar[str] = """
+SELECT pg_advisory_xact_lock(hashtextextended(%(lock_key)s, 0));
+""".strip()
+
+    EXPIRE_CLAIM_APPROVALS_SQL: ClassVar[str] = """
+UPDATE approvals
+SET status = 'expired'
+WHERE account_id = %(account_id)s
+  AND incident_id = %(incident_id)s
+  AND billing_period = %(billing_period)s
+  AND status IN ('pending', 'approved')
+  AND expires_at <= CURRENT_TIMESTAMP;
+""".strip()
+
+    SELECT_LIVE_CLAIM_APPROVAL_SQL: ClassVar[str] = """
+SELECT
+    approval_id,
+    tenant_id,
+    requester_subject,
+    requester_client_id,
+    tool_name,
+    arguments_sha256,
+    account_id,
+    incident_id,
+    billing_period,
+    policy_id,
+    policy_version,
+    net_credit_usd,
+    status,
+    approver_subject,
+    reason,
+    created_at,
+    expires_at,
+    decided_at
+FROM approvals
+WHERE account_id = %(account_id)s
+  AND incident_id = %(incident_id)s
+  AND billing_period = %(billing_period)s
+  AND status IN ('pending', 'approved')
+LIMIT 1;
+""".strip()
+
     SELECT_STATUS_SQL: ClassVar[str] = """
 SELECT
     status,
@@ -355,13 +397,21 @@ LIMIT 1;
             current_status=current_status,
         )
 
+    @staticmethod
+    def claim_lock_key(account_id: str, incident_id: str, billing_period: str) -> str:
+        """Return the advisory lock key serializing approval opening for one claim."""
+        return (
+            f"approvals:{len(account_id)}:{account_id}:"
+            f"{len(incident_id)}:{incident_id}:{billing_period}"
+        )
+
     @classmethod
     def create_from_connection(
         cls,
         conn: psycopg.Connection[object],
         record: ApprovalRecord,
     ) -> ApprovalRecord:
-        """Persist a new pending ApprovalRecord via conn."""
+        """Persist a new pending ApprovalRecord via conn unless the claim has a live approval."""
         validated = ApprovalValidator.validate_new_record(record)
         try:
             with conn.cursor() as cur:
@@ -389,6 +439,11 @@ LIMIT 1;
                     },
                 )
                 row = cur.fetchone()
+        except psycopg.errors.UniqueViolation as exc:
+            raise ApprovalConflictError(
+                validated.approval_id,
+                "A live approval already exists for this claim",
+            ) from exc
         except psycopg.Error as exc:
             raise ApprovalRepositoryError(
                 EngineErrorCode.APPROVAL_STORE_ERROR,
@@ -398,6 +453,57 @@ LIMIT 1;
         if row is None:
             raise ApprovalConflictError(validated.approval_id, "Approval ID already exists")
         return cls._row_to_record(row)
+
+    @classmethod
+    def open_claim_approval_from_connection(
+        cls,
+        conn: psycopg.Connection[object],
+        record: ApprovalRecord,
+    ) -> ApprovalRecord:
+        """Open the single live approval of a claim in one PostgreSQL transaction via conn.
+
+        The transaction first takes an advisory lock on the claim, so expiring stale live
+        approvals, looking up the live one, and inserting cannot interleave per claim.
+        """
+        validated = ApprovalValidator.validate_new_record(record)
+        claim_params = {
+            "account_id": validated.account_id,
+            "incident_id": validated.incident_id,
+            "billing_period": validated.billing_period,
+        }
+        try:
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute(
+                    cls.LOCK_CLAIM_SQL,
+                    {
+                        "lock_key": cls.claim_lock_key(
+                            validated.account_id,
+                            validated.incident_id,
+                            validated.billing_period,
+                        )
+                    },
+                )
+                cur.execute(cls.EXPIRE_CLAIM_APPROVALS_SQL, claim_params)
+                cur.execute(cls.SELECT_LIVE_CLAIM_APPROVAL_SQL, claim_params)
+                live_row = cur.fetchone()
+                if live_row is None:
+                    return cls.create_from_connection(conn, validated)
+                live = cls._row_to_record(live_row)
+                if ApprovalValidator.is_same_claim_request(live, validated):
+                    return live
+                raise ApprovalConflictError(
+                    validated.approval_id,
+                    "A different live approval already exists for this claim",
+                    current_status=live.status,
+                )
+        except ApprovalConflictError, ApprovalRepositoryError:
+            raise
+        except psycopg.Error as exc:
+            raise ApprovalRepositoryError(
+                EngineErrorCode.APPROVAL_STORE_ERROR,
+                "PostgreSQL open_claim_approval transaction failed",
+                {"error_type": type(exc).__name__},
+            ) from exc
 
     @classmethod
     def get_from_connection(
@@ -510,6 +616,7 @@ LIMIT 1;
         incident_id: str,
         billing_period: str,
         net_credit_usd: Decimal,
+        expected_settled_total_usd: Decimal,
         trace_id: str,
         principal_subject: str,
         audit_entry: AuditLogEntry | None = None,
@@ -532,6 +639,7 @@ LIMIT 1;
                         incident_id=incident_id,
                         billing_period=billing_period,
                         net_credit_usd=net_credit_usd,
+                        expected_settled_total_usd=expected_settled_total_usd,
                         trace_id=trace_id,
                         principal_subject=principal_subject,
                         approval_id=consumed.approval_id,
@@ -544,6 +652,7 @@ LIMIT 1;
                         incident_id=incident_id,
                         billing_period=billing_period,
                         net_credit_usd=net_credit_usd,
+                        expected_settled_total_usd=expected_settled_total_usd,
                         trace_id=trace_id,
                         principal_subject=principal_subject,
                         approval_id=consumed.approval_id,
@@ -561,7 +670,7 @@ LIMIT 1;
 
     def _connect(self) -> psycopg.Connection[object]:
         try:
-            return psycopg.connect(
+            conn = psycopg.connect(
                 self._dsn,
                 connect_timeout=self._connect_timeout,
                 autocommit=True,
@@ -572,11 +681,19 @@ LIMIT 1;
                 "Failed to connect to PostgreSQL approval repository",
                 {"error_type": type(exc).__name__},
             ) from exc
+        # Advisory locks need a fresh snapshot per statement, whatever the server default is.
+        conn.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+        return conn
 
     def create(self, record: ApprovalRecord) -> ApprovalRecord:
         """Persist a new pending ApprovalRecord in PostgreSQL."""
         with self._connect() as conn:
             return self.create_from_connection(conn, record)
+
+    def open_claim_approval(self, record: ApprovalRecord) -> ApprovalRecord:
+        """Open the single live approval of the claim of record in PostgreSQL."""
+        with self._connect() as conn:
+            return self.open_claim_approval_from_connection(conn, record)
 
     def get(self, approval_id: str) -> ApprovalRecord | None:
         """Load an ApprovalRecord from PostgreSQL by approval_id."""
@@ -615,6 +732,7 @@ LIMIT 1;
         incident_id: str,
         billing_period: str,
         net_credit_usd: Decimal,
+        expected_settled_total_usd: Decimal,
         trace_id: str,
         principal_subject: str,
         audit_entry: AuditLogEntry | None = None,
@@ -629,6 +747,7 @@ LIMIT 1;
                 incident_id=incident_id,
                 billing_period=billing_period,
                 net_credit_usd=net_credit_usd,
+                expected_settled_total_usd=expected_settled_total_usd,
                 trace_id=trace_id,
                 principal_subject=principal_subject,
                 audit_entry=audit_entry,

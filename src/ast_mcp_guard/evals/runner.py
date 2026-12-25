@@ -697,6 +697,10 @@ class EvalRunner:
                 net_credit_usd=self._verifier.parse_strict_decimal(
                     seed.net_credit_usd, "seed_settlements.net_credit_usd"
                 ),
+                expected_settled_total_usd=ledger.settled_total(
+                    seed.account_id,
+                    seed.billing_period,
+                ),
                 trace_id=f"seed-{case.case_id}",
                 principal_subject="eval-seed",
             )

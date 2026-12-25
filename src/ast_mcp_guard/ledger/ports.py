@@ -28,6 +28,28 @@ class DuplicateSettlementError(Exception):
         )
 
 
+class StaleSettledTotalError(Exception):
+    """Raised when the settled total a decision was computed against is no longer current."""
+
+    def __init__(
+        self,
+        account_id: str,
+        billing_period: str,
+        expected_settled_total_usd: Decimal,
+        actual_settled_total_usd: Decimal,
+    ) -> None:
+        """Initialize StaleSettledTotalError with the expected and observed monthly totals."""
+        self.code = EngineErrorCode.LEDGER_STALE_TOTAL
+        self.account_id = account_id
+        self.billing_period = billing_period
+        self.expected_settled_total_usd = expected_settled_total_usd
+        self.actual_settled_total_usd = actual_settled_total_usd
+        super().__init__(
+            f"[{self.code}] Settled total for ({account_id}, {billing_period}) changed from "
+            f"{expected_settled_total_usd} to {actual_settled_total_usd} USD since evaluation"
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class AuditLogEntry:
     """Validated audit payload persisted atomically alongside a ledger settlement."""
@@ -115,12 +137,18 @@ class CreditLedger(Protocol):
         incident_id: str,
         billing_period: str,
         net_credit_usd: Decimal,
+        expected_settled_total_usd: Decimal,
         trace_id: str,
         principal_subject: str,
         approval_id: str | None = None,
         audit_entry: AuditLogEntry | None = None,
     ) -> SettlementResult:
-        """Atomically persist settlement + audit row or raise DuplicateSettlementError."""
+        """Atomically persist settlement + audit row for a strictly positive credit.
+
+        Raises DuplicateSettlementError if the claim is already settled; otherwise raises
+        StaleSettledTotalError, writing nothing, if the current settled total for
+        (account_id, billing_period) differs from expected_settled_total_usd.
+        """
         ...
 
 
@@ -163,6 +191,18 @@ class LedgerValidator:
             raise CreditLedgerError(
                 EngineErrorCode.LEDGER_VALIDATION_ERROR,
                 f"Ledger USD field '{field_name}' out of NUMERIC(12, 2) range",
+                {"field": field_name, "value": str(quantized)},
+            )
+        return quantized
+
+    @classmethod
+    def validate_settlement_amount(cls, value: object, field_name: str) -> Decimal:
+        """Parse and quantize a strictly positive settlement USD amount without floats."""
+        quantized = cls.validate_usd_amount(value, field_name)
+        if quantized <= cls.ZERO_USD:
+            raise CreditLedgerError(
+                EngineErrorCode.LEDGER_VALIDATION_ERROR,
+                f"Ledger settlement field '{field_name}' must be strictly positive",
                 {"field": field_name, "value": str(quantized)},
             )
         return quantized
