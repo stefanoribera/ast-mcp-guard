@@ -9,15 +9,17 @@ permissions:
 
 jobs:
   quality-and-evals:
-    name: Quality Gates & Adversarial Replay Evals
+    name: Lint, Tests, and Regression Cases
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
 
@@ -30,13 +32,16 @@ jobs:
       - name: Run Ruff lint checks
         run: uv run ruff check .
 
+      - name: Check formatting
+        run: uv run ruff format --check .
+
       - name: Run Bandit SAST scan
         run: uv run bandit -r src/
 
       - name: Run Pytest with branch coverage gate
         run: uv run pytest --cov=src/ast_mcp_guard --cov-branch --cov-fail-under=85
 
-      - name: Run 30-case Pass^5 replay evaluation suite
+      - name: Run the 30 eval regression cases (replay)
         run: uv run python -m ast_mcp_guard.evals.runner --mode replay
 
   postgres-integration:
@@ -57,10 +62,12 @@ jobs:
           --health-retries 10
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
 
@@ -74,3 +81,27 @@ jobs:
         env:
           AST_MCP_GUARD_TEST_POSTGRES_ADMIN_DSN: postgresql://postgres:ci-${{ github.run_id }}-${{ github.run_attempt }}@localhost:5432/postgres
         run: uv run pytest tests/integration -m postgres
+
+  compose-smoke:
+    name: Compose Stack Smoke Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Install pinned Python
+        run: uv python install
+
+      - name: Sync locked dev environment
+        run: uv sync --locked --dev
+
+      - name: Build the image and run claims through the Compose stack
+        run: bash scripts/compose_smoke.sh

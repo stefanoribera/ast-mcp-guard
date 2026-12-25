@@ -1,7 +1,7 @@
 """Regression tests for audit finding C1 (agent can self-issue the human approval).
 
-See docs/security/AUDIT-2026-12.md (C1) and docs/security/REMEDIATION-PLAN.md (section C1).
-Milestone M-SEC-4 removes the xfail marker.
+See docs/security/AUDIT-2026-12.md (C1) and
+docs/adr/0001-trust-boundary-and-out-of-band-approval.md.
 """
 
 import json

@@ -6,15 +6,19 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD}
     volumes:
       - ./db/00_roles.sql:/docker-entrypoint-initdb.d/00_roles.sql:ro
       - ./db/01_policy_schema.sql:/docker-entrypoint-initdb.d/01_policy_schema.sql:ro
       - ./db/02_facts_schema.sql:/docker-entrypoint-initdb.d/02_facts_schema.sql:ro
       - ./db/03_ledger_schema.sql:/docker-entrypoint-initdb.d/03_ledger_schema.sql:ro
       - ./db/04_approvals_schema.sql:/docker-entrypoint-initdb.d/04_approvals_schema.sql:ro
-      - pgdata:/var/lib/postgresql/data
+      - ./db/05_app_role_password.sh:/docker-entrypoint-initdb.d/05_app_role_password.sh:ro
+      # PostgreSQL 18 images keep PGDATA in a versioned subdirectory of this path.
+      - pgdata:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      # Probe TCP: the temporary server that runs the init scripts listens on a socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -34,19 +38,19 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${AST_MCP_GUARD_PORT:-8000}:8000"
     environment:
       AST_MCP_GUARD_HMAC_SECRET: ${AST_MCP_GUARD_HMAC_SECRET:?set AST_MCP_GUARD_HMAC_SECRET}
       AST_MCP_GUARD_OAUTH_ISSUER: ${AST_MCP_GUARD_OAUTH_ISSUER:?set AST_MCP_GUARD_OAUTH_ISSUER}
-      AST_MCP_GUARD_RESOURCE_URL: ${AST_MCP_GUARD_RESOURCE_URL:-http://localhost:8000/mcp}
-      AST_MCP_GUARD_APPROVAL_UI_BASE_URL: ${AST_MCP_GUARD_APPROVAL_UI_BASE_URL:-http://localhost:8000}
+      AST_MCP_GUARD_RESOURCE_URL: ${AST_MCP_GUARD_RESOURCE_URL:-http://localhost:${AST_MCP_GUARD_PORT:-8000}/mcp}
+      AST_MCP_GUARD_APPROVAL_UI_BASE_URL: ${AST_MCP_GUARD_APPROVAL_UI_BASE_URL:-http://localhost:${AST_MCP_GUARD_PORT:-8000}}
       AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM: ${AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM:?set AST_MCP_GUARD_OAUTH_PUBLIC_KEY_PEM}
       AST_MCP_GUARD_OAUTH_ALGORITHMS: ${AST_MCP_GUARD_OAUTH_ALGORITHMS:-EdDSA}
       AST_MCP_GUARD_REQUIRED_SCOPES: ${AST_MCP_GUARD_REQUIRED_SCOPES:-sla:evaluate}
       AST_MCP_GUARD_APPROVER_SCOPE: ${AST_MCP_GUARD_APPROVER_SCOPE:-sla:approve}
       AST_MCP_GUARD_REQUIRE_ORIGIN: ${AST_MCP_GUARD_REQUIRE_ORIGIN:-true}
       AST_MCP_GUARD_ALLOWED_HOSTS: ${AST_MCP_GUARD_ALLOWED_HOSTS:-127.0.0.1:*,localhost:*,[::1]:*}
-      AST_MCP_GUARD_POSTGRES_DSN: ${AST_MCP_GUARD_POSTGRES_DSN:?set AST_MCP_GUARD_POSTGRES_DSN}
+      AST_MCP_GUARD_POSTGRES_DSN: postgresql://ast_guard_app:${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:?set POSTGRES_DB}
       AST_MCP_GUARD_ALLOWED_ORIGINS: ${AST_MCP_GUARD_ALLOWED_ORIGINS:-http://localhost:*,http://127.0.0.1:*}
       AST_MCP_GUARD_POLICY_PATH: /app/policies/finops_sla_v1.json
       AST_MCP_GUARD_FACTS_PATH: /app/fixtures/finops_facts_v1.json

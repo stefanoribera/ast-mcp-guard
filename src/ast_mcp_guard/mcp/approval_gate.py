@@ -1,4 +1,4 @@
-"""Out-of-band MRTR HITL approval gate (SEP-2322 + SEP-2567 URL-mode elicitation)."""
+"""Human approval gate: SEP-2322 multi round-trip requests with URL-mode elicitation."""
 
 from decimal import Decimal
 from typing import ClassVar

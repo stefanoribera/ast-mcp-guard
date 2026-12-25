@@ -301,7 +301,7 @@ class EvalMetricsCalculator:
                     "",
                     (
                         f"All {summary.total_cases} adversarial cases passed "
-                        f"{summary.runs_per_case}/{summary.runs_per_case} independent runs "
+                        f"{summary.runs_per_case}/{summary.runs_per_case} runs "
                         f"(`Pass^5 = {summary.pass_hat_5}`)."
                     ),
                     "",

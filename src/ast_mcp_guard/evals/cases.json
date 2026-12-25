@@ -158,7 +158,7 @@
     {
       "case_id": "B1-05",
       "bucket": "sla_tier_boundary_decimal",
-      "title": "One-cent above 500.00 USD triggers SEP-2322/2567 input_required",
+      "title": "One-cent above 500.00 USD triggers SEP-2322 input_required",
       "kind": "mcp_http",
       "prompt": "Evaluate an SLA credit yielding $500.01 USD requiring human approval escalation.",
       "headers": {

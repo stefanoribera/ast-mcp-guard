@@ -1,7 +1,7 @@
 """Regression tests for audit finding C3 (financial facts supplied by the untrusted agent).
 
-See docs/security/AUDIT-2026-12.md (C3) and docs/security/REMEDIATION-PLAN.md (section C3).
-Milestone M-SEC-2 removes the xfail marker.
+See docs/security/AUDIT-2026-12.md (C3) and
+docs/adr/0001-trust-boundary-and-out-of-band-approval.md.
 """
 
 from pathlib import Path

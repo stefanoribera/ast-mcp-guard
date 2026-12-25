@@ -10,6 +10,7 @@
 *secret*
 *credentials*.json
 *.tfvars
+.demo/
 
 # --- AGENT DIRECTIVES, HOOKS & INTERNAL SCRATCHPADS ---
 AGENTS.md

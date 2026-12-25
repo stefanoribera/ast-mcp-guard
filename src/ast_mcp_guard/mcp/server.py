@@ -229,8 +229,8 @@ class GuardMCPServer:
                 description=(
                     "Deterministically evaluate an enterprise cloud SLA credit claim from "
                     "server-side system-of-record facts using fail-closed AST rules, "
-                    "ROUND_HALF_UP Decimal math, and SEP-2322/2567 human approval for credits "
-                    "above 500.00 USD."
+                    "ROUND_HALF_UP Decimal math, and out-of-band human approval (SEP-2322) for "
+                    "credits above 500.00 USD."
                 ),
                 input_schema=EvaluateSlaCreditArgs.model_json_schema(),
             ),

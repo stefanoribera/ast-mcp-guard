@@ -1,4 +1,4 @@
-"""Tests for ApprovalRepository, PostgreSQL 18 approval schema, and Carbon C1 security checks."""
+"""Tests for ApprovalRepository, PostgreSQL 18 approval schema, and audit finding C1."""
 
 import asyncio
 import json
@@ -924,8 +924,8 @@ def test_approvals_sql_schema_and_roles_invariants() -> None:
     )
 
 
-def test_carbon_c1_fail_closed_security_matrix() -> None:
-    """Verify all 8 Carbon C1 attack vectors fail closed over the full HTTP stack."""
+def test_c1_fail_closed_security_matrix() -> None:
+    """Verify all 8 attack vectors of audit finding C1 fail closed over the full HTTP stack."""
     signing_key, public_pem = _make_keypair()
     now = [datetime.now(UTC)]
     period = (now[0] - timedelta(days=2)).strftime("%Y-%m")

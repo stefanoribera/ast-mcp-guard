@@ -2,7 +2,20 @@
 name = "ast-mcp-guard"
 version = "0.1.0"
 description = "Deterministic AST policy and Decimal SLA credit enforcement engine for MCP 2026-07-28."
+readme = "README.md"
 requires-python = ">=3.14,<3.15"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = ["mcp", "model-context-protocol", "sla", "finops", "policy", "human-in-the-loop"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Security",
+]
 dependencies = [
     "mcp~=2.3.0",
     "fastapi~=0.168.1",
@@ -10,6 +23,11 @@ dependencies = [
     "psycopg[binary]~=3.3.10",
     "pyjwt[crypto]~=2.15.1",
 ]
+
+[project.urls]
+Repository = "https://github.com/stefanoribera/ast-mcp-guard"
+Issues = "https://github.com/stefanoribera/ast-mcp-guard/issues"
+Security = "https://github.com/stefanoribera/ast-mcp-guard/security/policy"
 
 [dependency-groups]
 dev = [

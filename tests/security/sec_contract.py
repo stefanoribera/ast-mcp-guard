@@ -1,7 +1,7 @@
 """Shared contract helpers for security regression tests.
 
-The contract encoded here is specified in docs/security/REMEDIATION-PLAN.md.
-Do not weaken it: change it only together with the plan and with operator approval.
+The contract encoded here follows docs/adr/0001-trust-boundary-and-out-of-band-approval.md.
+Do not weaken it: change it only together with that decision record.
 """
 
 import json

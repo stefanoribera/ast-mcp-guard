@@ -1,8 +1,7 @@
 """Regression tests for audit finding C4 (no authentication on /mcp).
 
-See docs/security/AUDIT-2026-12.md (C4) and docs/security/REMEDIATION-PLAN.md (section C4).
-Milestone M-SEC-1 removes the xfail marker; it is strict, so a fix that lands
-without removing it also fails the suite.
+See docs/security/AUDIT-2026-12.md (C4) and
+docs/adr/0001-trust-boundary-and-out-of-band-approval.md.
 """
 
 from pathlib import Path

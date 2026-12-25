@@ -402,6 +402,9 @@ def test_container_and_env_example_purity() -> None:
     assert "02_facts_schema.sql" in compose
     assert "03_ledger_schema.sql" in compose
     assert "04_approvals_schema.sql" in compose
+    assert "05_app_role_password.sh" in compose
+    assert "postgresql://ast_guard_app:${POSTGRES_APP_PASSWORD:?" in compose
+    assert "- pgdata:/var/lib/postgresql\n" in compose
     assert "cap_drop:" in compose
     assert "- ALL" in compose
     assert 'user: "10001:10001"' in compose
@@ -416,7 +419,8 @@ def test_container_and_env_example_purity() -> None:
     env_example = Path(".env.example").read_text(encoding="utf-8")
     assert "AST_MCP_GUARD_HMAC_SECRET=" in env_example
     assert "POSTGRES_USER=ast_guard_migrator" in env_example
-    assert "AST_MCP_GUARD_POSTGRES_DSN=postgresql://ast_guard_app:" in env_example
+    assert "POSTGRES_APP_PASSWORD=replace-with-" in env_example
+    assert "AST_MCP_GUARD_POSTGRES_DSN" not in env_example
     assert "AST_MCP_GUARD_OAUTH_ISSUER=" in env_example
     assert "AST_MCP_GUARD_RESOURCE_URL=" in env_example
     assert "AST_MCP_GUARD_APPROVAL_UI_BASE_URL=" in env_example

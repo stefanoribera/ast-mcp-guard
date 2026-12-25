@@ -552,7 +552,7 @@ class EvalRunner:
         runs: int = DEFAULT_RUNS,
         env: Mapping[str, str] | None = None,
     ) -> SuiteEvalSummary:
-        """Execute all cases across `runs` independent trials and compute metrics."""
+        """Execute all cases `runs` times each and compute metrics."""
         if isinstance(runs, bool) or runs < 5:
             raise EvalRunnerError("runs must be an integer >= 5 for Pass@5 and Pass^5")
 
@@ -1188,7 +1188,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--runs",
         type=int,
         default=EvalRunner.DEFAULT_RUNS,
-        help="Independent evaluation runs per case (minimum 5 for Pass@5 / Pass^5).",
+        help="Evaluation runs per case (minimum 5 for Pass@5 / Pass^5).",
     )
     parser.add_argument(
         "--cases",

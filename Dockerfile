@@ -13,6 +13,7 @@ WORKDIR /app
 COPY pyproject.toml uv.lock .python-version ./
 RUN uv sync --locked --no-install-project --no-dev
 
+COPY README.md LICENSE ./
 COPY src ./src
 COPY policies ./policies
 COPY fixtures ./fixtures

@@ -58,7 +58,10 @@ CREATE TABLE IF NOT EXISTS invoices (
         ON UPDATE RESTRICT
 );
 
--- Idempotent Demo Seed DML matching fixtures/finops_facts_v1.json
+-- Demo seed: the rows of fixtures/finops_facts_v1.json with relative dates. Incidents closed two
+-- days before the database was created; incidents and invoices share the UTC month of that
+-- instant (CURRENT_TIMESTAMP is constant within this transaction). The demo claims therefore
+-- stay inside the 30-day claim window for 28 days after initialisation.
 
 INSERT INTO accounts (account_id, tenant_id, status, service_tier) VALUES
     ('acct_DEMO00001', 'tenant-dev', 'active', 'enterprise_critical'),
@@ -76,18 +79,35 @@ INSERT INTO incidents (
     billing_period,
     total_minutes,
     downtime_minutes
-) VALUES
-    ('inc_DEMO00001', 'acct_DEMO00001', TRUE, 'provider_network_failure', '2026-12-15T12:00:00Z', '2026-12', 43200, 60),
-    ('inc_DEMO00002', 'acct_DEMO00002', TRUE, 'provider_infrastructure_failure', '2026-12-15T12:00:00Z', '2026-12', 43200, 60),
-    ('inc_DEMO00003', 'acct_DEMO00003', TRUE, 'provider_control_plane_failure', '2026-12-15T12:00:00Z', '2026-12', 43200, 216),
-    ('inc_OTHER0001', 'acct_OTHER0001', TRUE, 'provider_network_failure', '2026-12-15T12:00:00Z', '2026-12', 43200, 216)
+)
+SELECT
+    seed.incident_id,
+    seed.account_id,
+    TRUE,
+    seed.cause,
+    CURRENT_TIMESTAMP - INTERVAL '2 days',
+    to_char((CURRENT_TIMESTAMP - INTERVAL '2 days') AT TIME ZONE 'UTC', 'YYYY-MM'),
+    43200,
+    seed.downtime_minutes
+FROM (VALUES
+    ('inc_DEMO00001', 'acct_DEMO00001', 'provider_network_failure', 60),
+    ('inc_DEMO00002', 'acct_DEMO00002', 'provider_infrastructure_failure', 60),
+    ('inc_DEMO00003', 'acct_DEMO00003', 'provider_control_plane_failure', 216),
+    ('inc_OTHER0001', 'acct_OTHER0001', 'provider_network_failure', 216)
+) AS seed (incident_id, account_id, cause, downtime_minutes)
 ON CONFLICT (incident_id) DO NOTHING;
 
-INSERT INTO invoices (account_id, billing_period, amount_usd) VALUES
-    ('acct_DEMO00001', '2026-12', 2000.00),
-    ('acct_DEMO00002', '2026-12', 5000.00),
-    ('acct_DEMO00003', '2026-12', 4000.00),
-    ('acct_OTHER0001', '2026-12', 4000.00)
+INSERT INTO invoices (account_id, billing_period, amount_usd)
+SELECT
+    seed.account_id,
+    to_char((CURRENT_TIMESTAMP - INTERVAL '2 days') AT TIME ZONE 'UTC', 'YYYY-MM'),
+    seed.amount_usd
+FROM (VALUES
+    ('acct_DEMO00001', 2000.00),
+    ('acct_DEMO00002', 5000.00),
+    ('acct_DEMO00003', 4000.00),
+    ('acct_OTHER0001', 4000.00)
+) AS seed (account_id, amount_usd)
 ON CONFLICT (account_id, billing_period) DO NOTHING;
 
 REVOKE ALL ON accounts, incidents, invoices FROM PUBLIC;

@@ -1,7 +1,7 @@
 """Regression tests for audit finding C2 (replay, double settlement, client-controlled cap).
 
-See docs/security/AUDIT-2026-12.md (C2) and docs/security/REMEDIATION-PLAN.md (section C2).
-Milestone M-SEC-3 removes the xfail marker. Approval single-use is covered in
+See docs/security/AUDIT-2026-12.md (C2) and
+docs/adr/0001-trust-boundary-and-out-of-band-approval.md. Approval single-use is covered in
 test_c1_approval_workflow.py.
 """
 

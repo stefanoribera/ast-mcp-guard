@@ -1285,7 +1285,7 @@ def test_request_state_boundary_tamper_expiry_and_binding() -> None:
 
 
 def test_full_mrtr_approval_round_trip_and_decline_via_http() -> None:
-    """Verify SEP-2322/2567 URL-mode elicitation and out-of-band approval/decline/replay."""
+    """Verify SEP-2322 URL-mode elicitation and out-of-band approval/decline/replay."""
     now = [datetime(2026, 12, 18, 12, 0, 0, tzinfo=UTC)]
     cfg = _make_config(approval_ttl_seconds=120)
     gate = ApprovalGate(
@@ -1480,7 +1480,7 @@ def test_full_mrtr_approval_round_trip_and_decline_via_http() -> None:
 
 
 def test_zero_column_zero_executable_state_across_src() -> None:
-    """Enforce AGENTS.md §2.3 zero column-0 executable state across all source modules."""
+    """Enforce zero column-0 executable state across all source modules."""
     src_root = Path("src/ast_mcp_guard")
     py_files = sorted(src_root.rglob("*.py"))
     assert py_files
