@@ -1,5 +1,6 @@
 """Atomic SLA credit settlement ledger ports and in-memory/PostgreSQL implementations."""
 
+from ast_mcp_guard.ledger.audit_chain import AuditChain as AuditChain
 from ast_mcp_guard.ledger.memory_ledger import InMemoryCreditLedger as InMemoryCreditLedger
 from ast_mcp_guard.ledger.ports import AuditLogEntry as AuditLogEntry
 from ast_mcp_guard.ledger.ports import CreditLedger as CreditLedger

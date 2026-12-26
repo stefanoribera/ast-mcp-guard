@@ -18,7 +18,7 @@ Include the commit, the configuration that matters, and the requests that reprod
 | Human approver (`/approvals/...`) | For decisions within its tenant | It needs the scope `sla:approve` and a token subject different from the requester's. |
 | Identity provider | Yes | It issues subjects, tenants, and scopes. The server verifies its signature with one configured public key. |
 | Facts source and policy | Yes | The server applies them as they are. |
-| Database owner | Yes | It can change any row. The server itself connects as the restricted role `ast_guard_app`. |
+| Database owner | Yes | It can change any row. Only changes to the audit log are detectable, and only while the owner does not hold the audit key. The server itself connects as the restricted role `ast_guard_app`. |
 
 ## What it protects against
 
@@ -30,6 +30,7 @@ Include the commit, the configuration that matters, and the requests that reprod
 - **Forged or misdirected tokens.** Unsigned, symmetric, expired, and wrong-audience tokens are rejected.
 - **Browser-based requests** from foreign origins, and DNS rebinding, through the Origin and Host allowlists.
 - **Rewriting history through the server's database role**, which cannot update or delete ledger and audit rows.
+- **Unnoticed changes to the audit log.** On PostgreSQL, each audit row carries an HMAC that covers its content and the previous row. [`verify_audit`](src/ast_mcp_guard/ledger/verify_audit.py) detects rows that someone without the key has changed, reordered, inserted, or deleted, except for the case below.
 
 ## What it does not protect against
 
@@ -40,6 +41,9 @@ Include the commit, the configuration that matters, and the requests that reprod
 - **Misleading text from the model.** The server does not check what the agent tells the customer.
 - **Load.** The step budget bounds one agent's loops within one process. It is not a rate limiter, and database calls block the event loop.
 - **Plain HTTP.** The server does not terminate TLS; put it behind a proxy that does.
-- **Tampering by the database owner.** Audit rows are not hash-chained, and only settlements are recorded.
+- **Deletion of the newest audit rows**, unless the verifier is given a chain head that was recorded outside the database (`--expect-head`).
+- **Tampering by whoever holds both the audit key and owner rights on the database.** They can rewrite the whole chain. The server holds the key too, so a compromised server can add false rows, but its database role cannot change old ones.
+- **Tampering with other tables.** Settlements, approvals, facts, and the policy are not hash-chained.
+- **A record of refused requests.** The audit log contains decisions only, not calls that were rejected before a decision.
 
 The remaining open findings are listed in the [audit](docs/security/AUDIT-2026-12.md), and the practical consequences in the README under [Known limitations](README.md#known-limitations).

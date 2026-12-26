@@ -99,11 +99,12 @@ class InMemoryApprovalRepository:
         self,
         approval_id: str,
         *,
+        ledger: CreditLedger,
         approver_subject: str,
         approved: bool,
         reason: str | None = None,
     ) -> ApprovalRecord:
-        """Transition a pending, non-expired approval to approved or declined."""
+        """Transition a pending, non-expired approval and record its audit row under the lock."""
         canonical_id = ApprovalValidator.require_uuid_str(approval_id, "approval_id")
         approver = ApprovalValidator.require_non_empty_str(approver_subject, "approver_subject")
         if not isinstance(approved, bool):
@@ -151,6 +152,7 @@ class InMemoryApprovalRepository:
                 reason=normalized_reason,
                 decided_at=now_utc,
             )
+            ledger.record_audit(ApprovalValidator.decision_audit_entry(updated))
             self._records[canonical_id] = updated
             return updated
 
@@ -204,6 +206,7 @@ class InMemoryApprovalRepository:
         net_credit_usd: Decimal,
         expected_settled_total_usd: Decimal,
         trace_id: str,
+        tenant_id: str,
         principal_subject: str,
         audit_entry: AuditLogEntry | None = None,
     ) -> tuple[ApprovalRecord, SettlementResult]:
@@ -218,6 +221,7 @@ class InMemoryApprovalRepository:
                 net_credit_usd=net_credit_usd,
                 expected_settled_total_usd=expected_settled_total_usd,
                 trace_id=trace_id,
+                tenant_id=tenant_id,
                 principal_subject=principal_subject,
                 approval_id=consumed.approval_id,
                 audit_entry=audit_entry,

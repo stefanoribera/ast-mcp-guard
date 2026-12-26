@@ -20,6 +20,7 @@ from pydantic import (
     Field,
     SecretStr,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -69,7 +70,7 @@ class MCPConfigError(MCPGuardError):
 
 
 class MCPConfigMissingSecretError(MCPConfigError, KeyError):
-    """Raised fail-fast when the required HMAC signing secret is absent."""
+    """Raised fail-fast when a required HMAC secret or key is absent."""
 
 
 class MCPServerConfig(BaseModel):
@@ -79,6 +80,7 @@ class MCPServerConfig(BaseModel):
 
     SUPPORTED_PROTOCOL_VERSION: ClassVar[str] = "2026-07-28"
     ENV_HMAC_SIGNING_VAR: ClassVar[str] = "AST_MCP_GUARD_HMAC_SECRET"
+    ENV_AUDIT_HMAC_KEY: ClassVar[str] = "AST_MCP_GUARD_AUDIT_HMAC_KEY"
     ENV_ALLOWED_ORIGINS: ClassVar[str] = "AST_MCP_GUARD_ALLOWED_ORIGINS"
     ENV_POLICY_PATH: ClassVar[str] = "AST_MCP_GUARD_POLICY_PATH"
     ENV_FACTS_PATH: ClassVar[str] = "AST_MCP_GUARD_FACTS_PATH"
@@ -136,6 +138,7 @@ class MCPServerConfig(BaseModel):
     policy_path: Path = DEFAULT_POLICY_PATH
     facts_path: Path = DEFAULT_FACTS_PATH
     postgres_dsn: SecretStr | None = None
+    audit_hmac_key: SecretStr | None = None
     default_policy_id: str = Field(default="finops_sla_v1", min_length=1)
     approval_threshold_usd: Decimal = DEFAULT_APPROVAL_THRESHOLD_USD
     approval_ttl_seconds: int = Field(default=DEFAULT_APPROVAL_TTL_SECONDS, ge=1, le=86_400)
@@ -144,26 +147,43 @@ class MCPServerConfig(BaseModel):
     tools_list_cache_scope: Literal["public", "private"] = DEFAULT_TOOLS_LIST_CACHE_SCOPE
     max_request_body_bytes: int = Field(default=DEFAULT_MAX_REQUEST_BODY_BYTES, ge=1024)
 
-    @field_validator("hmac_secret")
+    @field_validator("hmac_secret", "audit_hmac_key")
     @classmethod
-    def _validate_hmac_secret(cls, value: SecretStr) -> SecretStr:
+    def _validate_hmac_secret(
+        cls,
+        value: SecretStr | None,
+        info: ValidationInfo,
+    ) -> SecretStr | None:
+        if value is None:
+            return None
+        label = "Audit HMAC key" if info.field_name == "audit_hmac_key" else "HMAC secret"
         raw_secret = value.get_secret_value()
         if not raw_secret.strip():
             raise MCPConfigError(
                 MCPGuardErrorCode.CONFIG_INVALID_VALUE,
-                "HMAC secret must not be empty or whitespace-only",
+                f"{label} must not be empty or whitespace-only",
             )
         encoded_len = len(raw_secret.encode("utf-8"))
         if encoded_len < cls.MIN_HMAC_SECRET_BYTES:
             raise MCPConfigError(
                 MCPGuardErrorCode.CONFIG_INVALID_VALUE,
                 (
-                    f"HMAC secret must be at least {cls.MIN_HMAC_SECRET_BYTES} UTF-8 bytes; "
+                    f"{label} must be at least {cls.MIN_HMAC_SECRET_BYTES} UTF-8 bytes; "
                     f"got {encoded_len}"
                 ),
                 {"min_bytes": cls.MIN_HMAC_SECRET_BYTES, "actual_bytes": encoded_len},
             )
         return value
+
+    @model_validator(mode="after")
+    def _require_audit_hmac_key_with_postgres(self) -> MCPServerConfig:
+        if self.postgres_dsn is not None and self.audit_hmac_key is None:
+            raise MCPConfigMissingSecretError(
+                MCPGuardErrorCode.CONFIG_MISSING_ENV,
+                f"{self.ENV_AUDIT_HMAC_KEY} is required when a PostgreSQL DSN is configured",
+                {"env_var": self.ENV_AUDIT_HMAC_KEY},
+            )
+        return self
 
     @staticmethod
     def _has_control_or_whitespace(value: str) -> bool:
@@ -574,6 +594,10 @@ class MCPServerConfig(BaseModel):
                 )
             postgres_dsn = SecretStr(raw_dsn)
 
+        audit_hmac_key: SecretStr | None = None
+        if cls.ENV_AUDIT_HMAC_KEY in source:
+            audit_hmac_key = SecretStr(source[cls.ENV_AUDIT_HMAC_KEY])
+
         approval_ttl_seconds = cls._parse_int_env(
             source,
             cls.ENV_APPROVAL_TTL_SECONDS,
@@ -622,6 +646,7 @@ class MCPServerConfig(BaseModel):
                 policy_path=policy_path,
                 facts_path=facts_path,
                 postgres_dsn=postgres_dsn,
+                audit_hmac_key=audit_hmac_key,
                 approval_ttl_seconds=approval_ttl_seconds,
                 max_steps_per_trace=max_steps_per_trace,
                 tools_list_ttl_ms=tools_list_ttl_ms,

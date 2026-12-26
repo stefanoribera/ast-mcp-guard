@@ -31,7 +31,7 @@ Every `/mcp` request needs an OAuth bearer token: a JWT signed with EdDSA, ES256
 
 - A claim, identified by `(account_id, incident_id, billing_period)`, settles at most once. A second attempt is denied with `duplicate_claim`.
 - The caller passes the settled total its decision was based on. The ledger recomputes that total inside the settlement critical section and writes nothing if it has changed. The server then evaluates the claim again, at most three times, and fails closed after that. This keeps the cap intact when several instances settle claims of one account at once.
-- In PostgreSQL, the settlement and its audit row are written in one transaction.
+- In PostgreSQL, the settlement and its audit row are written in one transaction. The audit log also records every decision that settles nothing; see [ADR 0002](0002-tamper-evident-audit-log.md).
 
 ### 3. Approval is a server-side record, decided by someone else
 

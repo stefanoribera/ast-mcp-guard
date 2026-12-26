@@ -270,7 +270,7 @@
         "result_type": "complete",
         "is_error": false,
         "outcome": "deny",
-        "matched_rule_id": "deny_excluded_outage_cause"
+        "matched_rule_id": "deny_non_eligible_outage_cause"
       }
     },
     {

@@ -54,14 +54,24 @@ CREATE TABLE IF NOT EXISTS policy_rule_parameters (
         ON UPDATE RESTRICT
 );
 
+-- Hash-chained by the application: see src/ast_mcp_guard/ledger/audit_chain.py. The claim columns
+-- have no foreign keys because the facts tables are created later, in 02_facts_schema.sql.
 CREATE TABLE IF NOT EXISTS execution_audit_log (
     audit_id UUID PRIMARY KEY DEFAULT uuidv7(),
+    chain_seq BIGINT NOT NULL UNIQUE CHECK (chain_seq > 0),
     trace_id TEXT NOT NULL CHECK (btrim(trace_id) <> ''),
+    tenant_id TEXT NOT NULL CHECK (btrim(tenant_id) <> ''),
+    principal_subject TEXT NOT NULL CHECK (btrim(principal_subject) <> ''),
+    account_id TEXT NOT NULL CHECK (account_id ~ '^acct_[A-Za-z0-9]{8,32}$'),
+    incident_id TEXT NOT NULL CHECK (incident_id ~ '^inc_[A-Za-z0-9]{8,32}$'),
+    billing_period TEXT NOT NULL CHECK (billing_period ~ '^\d{4}-(0[1-9]|1[0-2])$'),
     scope_id TEXT NOT NULL,
     matched_rule_id TEXT NULL,
     decision_code TEXT NOT NULL CHECK (btrim(decision_code) <> ''),
-    outcome TEXT NOT NULL CHECK (outcome IN ('allow', 'deny', 'approval_required', 'no_sla_breach')),
-    gross_credit_usd NUMERIC(12, 2) NOT NULL CHECK (gross_credit_usd >= 0),
+    outcome TEXT NOT NULL CHECK (
+        outcome IN ('allow', 'deny', 'approval_required', 'no_sla_breach', 'approved', 'declined')
+    ),
+    gross_credit_usd NUMERIC(12, 2) NULL CHECK (gross_credit_usd >= 0),
     net_credit_usd NUMERIC(12, 2) NOT NULL CHECK (net_credit_usd >= 0),
     requires_human_approval BOOLEAN NOT NULL DEFAULT FALSE,
     approval_verified BOOLEAN NOT NULL DEFAULT FALSE,
@@ -69,6 +79,11 @@ CREATE TABLE IF NOT EXISTS execution_audit_log (
     evaluation_context JSONB NOT NULL CHECK (jsonb_typeof(evaluation_context) = 'object'),
     decision_payload JSONB NOT NULL CHECK (jsonb_typeof(decision_payload) = 'object'),
     evaluated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    prev_hash BYTEA NOT NULL UNIQUE CHECK (octet_length(prev_hash) = 32),
+    row_hash BYTEA NOT NULL UNIQUE CHECK (octet_length(row_hash) = 32),
+    -- Approvals do not store a gross amount, so approver decisions have none.
+    CONSTRAINT chk_execution_audit_log_gross_credit
+        CHECK (gross_credit_usd IS NOT NULL OR outcome IN ('approved', 'declined')),
     CONSTRAINT fk_execution_audit_log_scope
         FOREIGN KEY (scope_id)
         REFERENCES policy_scopes (scope_id)
@@ -86,6 +101,9 @@ CREATE INDEX IF NOT EXISTS idx_execution_audit_log_trace_id
 
 CREATE INDEX IF NOT EXISTS idx_execution_audit_log_scope_outcome
     ON execution_audit_log (scope_id, outcome, evaluated_at);
+
+CREATE INDEX IF NOT EXISTS idx_execution_audit_log_account_period
+    ON execution_audit_log (account_id, billing_period, evaluated_at);
 
 CREATE OR REPLACE FUNCTION forbid_execution_audit_log_mutation()
 RETURNS TRIGGER
@@ -121,7 +139,7 @@ INSERT INTO policy_scopes (
     is_active
 ) VALUES (
     'finops_sla_v1',
-    '1.0.0',
+    '1.1.0',
     'enterprise_cloud_finops_sla',
     'USD',
     16,
@@ -149,11 +167,11 @@ INSERT INTO policy_rules (
 ),
 (
     'finops_sla_v1',
-    'deny_excluded_outage_cause',
+    'deny_non_eligible_outage_cause',
     'guard',
     20,
-    'Deny SLA credit claims caused by excluded outage categories.',
-    '{"type": "compare", "op": "in", "left": {"type": "var", "path": "outage_cause"}, "right": {"type": "list", "items": [{"type": "literal", "value": "customer_misconfiguration"}, {"type": "literal", "value": "scheduled_maintenance"}, {"type": "literal", "value": "force_majeure"}, {"type": "literal", "value": "beta_preview_service"}]}}'::jsonb,
+    'Deny SLA credit claims whose outage cause is not on the eligible list.',
+    '{"type": "compare", "op": "not_in", "left": {"type": "var", "path": "outage_cause"}, "right": {"type": "list", "items": [{"type": "literal", "value": "provider_infrastructure_failure"}, {"type": "literal", "value": "provider_network_failure"}, {"type": "literal", "value": "provider_control_plane_failure"}]}}'::jsonb,
     TRUE
 ),
 (
@@ -256,7 +274,7 @@ INSERT INTO policy_rule_parameters (
 ) VALUES
 -- Guard rule reasons
 ('finops_sla_v1', 'deny_unverified_incident', 'reason', 'Incident record must be verified before issuing an SLA credit.', 'string'),
-('finops_sla_v1', 'deny_excluded_outage_cause', 'reason', 'Outage cause is excluded from SLA credit eligibility.', 'string'),
+('finops_sla_v1', 'deny_non_eligible_outage_cause', 'reason', 'Outage cause is not eligible for SLA credits.', 'string'),
 ('finops_sla_v1', 'deny_inactive_account', 'reason', 'Account must be in active standing to receive an SLA credit.', 'string'),
 ('finops_sla_v1', 'deny_expired_claim_window', 'reason', 'SLA credit claim window of 30 days has expired.', 'string'),
 ('finops_sla_v1', 'deny_free_trial_tier', 'reason', 'Free trial accounts are not covered by financial SLA guarantees.', 'string'),
@@ -296,6 +314,7 @@ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ast_guard_app') THEN
         GRANT SELECT ON policy_scopes, policy_rules, policy_rule_parameters TO ast_guard_app;
         GRANT INSERT ON execution_audit_log TO ast_guard_app;
+        GRANT SELECT (chain_seq, row_hash) ON execution_audit_log TO ast_guard_app;
     END IF;
 END
 $$;

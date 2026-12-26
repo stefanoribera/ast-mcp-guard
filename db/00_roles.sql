@@ -18,6 +18,12 @@ BEGIN
 END
 $$;
 
+-- Every decision waits for the audit chain lock, so a transaction that hangs while holding it
+-- would block all others. These limits end the wait and the hung transaction.
+ALTER ROLE ast_guard_app SET lock_timeout = '5s';
+ALTER ROLE ast_guard_app SET statement_timeout = '10s';
+ALTER ROLE ast_guard_app SET idle_in_transaction_session_timeout = '10s';
+
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
@@ -51,6 +57,7 @@ BEGIN
 
     IF to_regclass('public.execution_audit_log') IS NOT NULL THEN
         GRANT INSERT ON execution_audit_log TO ast_guard_app;
+        GRANT SELECT (chain_seq, row_hash) ON execution_audit_log TO ast_guard_app;
     END IF;
 
     IF to_regclass('public.sla_credit_ledger') IS NOT NULL THEN

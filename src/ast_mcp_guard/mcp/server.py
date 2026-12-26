@@ -5,8 +5,10 @@ import json
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from typing import ClassVar, NoReturn
 
 import mcp.types as types
@@ -78,6 +80,16 @@ from ast_mcp_guard.mcp.step_limiter import (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _ClaimCall:
+    """One authenticated and validated tool call, with the facts loaded for its claim."""
+
+    principal: AuthenticatedPrincipal
+    args: EvaluateSlaCreditArgs
+    step_status: StepBudgetStatus
+    facts_context: Mapping[str, object]
+
+
 class GuardMCPServer:
     """Stateless MCP 2026-07-28 server enforcing AST policies, Decimal math, and MRTR HITL."""
 
@@ -129,6 +141,7 @@ class GuardMCPServer:
         elif config.postgres_dsn is not None:
             self._credit_ledger = PostgresCreditLedger(
                 config.postgres_dsn.get_secret_value(),
+                audit_hmac_key=config.audit_hmac_key,
                 default_scope_id=config.default_policy_id,
             )
         else:
@@ -310,29 +323,6 @@ class GuardMCPServer:
             data={"code": str(MCPGuardErrorCode.FACTS_NOT_FOUND)},
         )
 
-    @staticmethod
-    def _build_eval_context(
-        *,
-        incident_verified: bool,
-        outage_cause: str,
-        account_status: str,
-        claim_age_days: int,
-        service_tier: str,
-        monthly_invoice_usd: Decimal,
-        observed_uptime_pct: Decimal | None,
-        prior_credits_usd: Decimal,
-    ) -> dict[str, object]:
-        return {
-            "incident_verified": incident_verified,
-            "outage_cause": outage_cause,
-            "account_status": account_status,
-            "claim_age_days": claim_age_days,
-            "service_tier": service_tier,
-            "monthly_invoice_usd": monthly_invoice_usd,
-            "observed_uptime_pct": observed_uptime_pct,
-            "prior_credits_applied_usd": prior_credits_usd,
-        }
-
     def _execute_evaluate_sla_credit(
         self,
         *,
@@ -360,66 +350,43 @@ class GuardMCPServer:
 
         now_utc = self._now_fn().astimezone(UTC)
         claim_age_days = max(0, (now_utc.date() - incident.closed_at.astimezone(UTC).date()).days)
-        observed_uptime_pct = self._verifier.compute_uptime_pct(
-            incident.total_minutes,
-            incident.downtime_minutes,
-        )
         # trace_id only groups calls for the step budget; it is not part of what is approved.
         args_payload = args.model_dump(exclude_none=True, exclude={"trace_id"})
         args_sha256 = ApprovalValidator.compute_arguments_digest(args_payload)
 
+        call = _ClaimCall(
+            principal=principal,
+            args=args,
+            step_status=step_status,
+            facts_context={
+                "incident_verified": incident.verified,
+                "outage_cause": incident.cause.value,
+                "account_status": account.status.value,
+                "claim_age_days": claim_age_days,
+                "service_tier": account.service_tier,
+                "monthly_invoice_usd": invoice.amount_usd,
+                "observed_uptime_pct": self._verifier.compute_uptime_pct(
+                    incident.total_minutes,
+                    incident.downtime_minutes,
+                ),
+            },
+        )
+
         if request_state is not None:
             return self._handle_retried_approval_request(
-                principal=principal,
-                args=args,
+                call,
                 args_sha256=args_sha256,
-                account_id=account.account_id,
-                incident_id=incident.incident_id,
-                incident_verified=incident.verified,
-                outage_cause=incident.cause.value,
-                account_status=account.status.value,
-                service_tier=account.service_tier,
-                monthly_invoice_usd=invoice.amount_usd,
-                claim_age_days=claim_age_days,
-                observed_uptime_pct=observed_uptime_pct,
-                step_status=step_status,
                 now_utc=now_utc,
                 approval_id=request_state,
             )
 
         for _attempt in range(self.MAX_SETTLEMENT_ATTEMPTS):
             if self._credit_ledger.is_settled(
-                account.account_id,
-                incident.incident_id,
-                args.billing_period,
+                args.account_id, args.incident_id, args.billing_period
             ):
-                return self._build_duplicate_claim_result(
-                    trace_id=args.trace_id,
-                    step_status=step_status,
-                    observed_uptime_pct=observed_uptime_pct,
-                )
+                return self._conclude_duplicate_claim(call)
 
-            prior_credits_usd = self._credit_ledger.settled_total(
-                account.account_id,
-                args.billing_period,
-            )
-
-            eval_context = self._build_eval_context(
-                incident_verified=incident.verified,
-                outage_cause=incident.cause.value,
-                account_status=account.status.value,
-                claim_age_days=claim_age_days,
-                service_tier=account.service_tier,
-                monthly_invoice_usd=invoice.amount_usd,
-                observed_uptime_pct=observed_uptime_pct,
-                prior_credits_usd=prior_credits_usd,
-            )
-
-            decision = self._policy_store.evaluate_claim(
-                policy_id=self._config.default_policy_id,
-                context=eval_context,
-                claimed_credit_usd=args.claimed_credit_usd,
-            )
+            prior_credits_usd, eval_context, decision = self._evaluate_against_ledger(call)
 
             if self._approval_gate.requires_approval(decision):
                 record = ApprovalRecord(
@@ -429,8 +396,8 @@ class GuardMCPServer:
                     requester_client_id=principal.client_id,
                     tool_name=self.TOOL_EVALUATE_SLA_CREDIT,
                     arguments_sha256=args_sha256,
-                    account_id=account.account_id,
-                    incident_id=incident.incident_id,
+                    account_id=args.account_id,
+                    incident_id=args.incident_id,
                     billing_period=args.billing_period,
                     policy_id=decision.policy_id,
                     policy_version=decision.policy_version,
@@ -451,16 +418,18 @@ class GuardMCPServer:
                         data={"code": str(MCPGuardErrorCode.APPROVAL_ALREADY_PENDING)},
                     ) from exc
                 if opened.status == ApprovalStatus.DECLINED:
-                    return self._build_declined_claim_result(
-                        trace_id=args.trace_id,
-                        step_status=step_status,
-                        decision=decision,
-                        observed_uptime_pct=observed_uptime_pct,
+                    # No approver identity or reason: the caller may not be the requester.
+                    return self._conclude(
+                        call,
+                        decision.model_copy(
+                            update={"matched_rule_id": self.DECLINED_CLAIM_RULE_ID}
+                        ),
+                        eval_context,
+                        outcome=PolicyDecisionOutcome.DENY,
+                        reason=self.DECLINED_CLAIM_REASON,
+                        approval_id=opened.approval_id,
                     )
-                return self._approval_gate.build_input_required_result(
-                    approval_id=opened.approval_id,
-                    decision=decision,
-                )
+                return self._pause_for_approval(call, decision, eval_context, opened.approval_id)
 
             if input_responses is not None:
                 raise ApprovalResponseInvalidError(
@@ -468,64 +437,39 @@ class GuardMCPServer:
                     "Unexpected inputResponses for claim not requiring approval",
                 )
 
-            if decision.outcome == PolicyDecisionOutcome.ALLOW:
-                try:
-                    return self._settle_and_build_allow_result(
-                        principal=principal,
-                        args=args,
-                        step_status=step_status,
-                        decision=decision,
-                        eval_context=eval_context,
-                        expected_settled_total_usd=prior_credits_usd,
-                        observed_uptime_pct=observed_uptime_pct,
-                        approval_id=None,
-                        approver_id=None,
-                        approval_verified=False,
-                    )
-                except StaleSettledTotalError:
-                    continue
+            if decision.outcome != PolicyDecisionOutcome.ALLOW:
+                return self._conclude(call, decision, eval_context)
 
-            payload = self._build_decision_payload(
+            settle = partial(
+                self._credit_ledger.settle,
+                account_id=args.account_id,
+                incident_id=args.incident_id,
+                billing_period=args.billing_period,
+                net_credit_usd=decision.net_credit_usd,
+                expected_settled_total_usd=prior_credits_usd,
                 trace_id=args.trace_id,
-                step_status=step_status,
-                decision=decision,
-                observed_uptime_pct=observed_uptime_pct,
-                settlement=None,
+                tenant_id=principal.tenant_id,
+                principal_subject=principal.subject,
+                approval_id=None,
             )
-            return types.CallToolResult(
-                content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
-                structured_content=payload,
-                is_error=False,
-            )
+            try:
+                return self._conclude(call, decision, eval_context, settle=settle)
+            except DuplicateSettlementError:
+                return self._conclude_duplicate_claim(call)
+            except StaleSettledTotalError:
+                continue
 
-        raise CreditLedgerError(
-            EngineErrorCode.LEDGER_SETTLEMENT_ERROR,
-            "Settled total kept changing during settlement; no credit was issued",
-            {
-                "attempts": self.MAX_SETTLEMENT_ATTEMPTS,
-                "cause_code": str(EngineErrorCode.LEDGER_STALE_TOTAL),
-            },
-        )
+        raise self._settled_total_unstable_error()
 
     def _handle_retried_approval_request(
         self,
+        call: _ClaimCall,
         *,
-        principal: AuthenticatedPrincipal,
-        args: EvaluateSlaCreditArgs,
         args_sha256: str,
-        account_id: str,
-        incident_id: str,
-        incident_verified: bool,
-        outage_cause: str,
-        account_status: str,
-        service_tier: str,
-        monthly_invoice_usd: Decimal,
-        claim_age_days: int,
-        observed_uptime_pct: Decimal | None,
-        step_status: StepBudgetStatus,
         now_utc: datetime,
         approval_id: str,
     ) -> types.CallToolResult | types.InputRequiredResult:
+        principal, args = call.principal, call.args
         record = self._approval_repository.get(approval_id)
         if (
             record is None
@@ -533,8 +477,8 @@ class GuardMCPServer:
             or record.requester_subject != principal.subject
             or record.tool_name != self.TOOL_EVALUATE_SLA_CREDIT
             or not hmac.compare_digest(record.arguments_sha256, args_sha256)
-            or record.account_id != account_id
-            or record.incident_id != incident_id
+            or record.account_id != args.account_id
+            or record.incident_id != args.incident_id
             or record.billing_period != args.billing_period
         ):
             raise MCPError(
@@ -560,29 +504,12 @@ class GuardMCPServer:
             )
 
         for _attempt in range(self.MAX_SETTLEMENT_ATTEMPTS):
-            if self._credit_ledger.is_settled(account_id, incident_id, args.billing_period):
-                return self._build_duplicate_claim_result(
-                    trace_id=args.trace_id,
-                    step_status=step_status,
-                    observed_uptime_pct=observed_uptime_pct,
-                )
+            if self._credit_ledger.is_settled(
+                args.account_id, args.incident_id, args.billing_period
+            ):
+                return self._conclude_duplicate_claim(call)
 
-            prior_credits_usd = self._credit_ledger.settled_total(account_id, args.billing_period)
-            eval_context = self._build_eval_context(
-                incident_verified=incident_verified,
-                outage_cause=outage_cause,
-                account_status=account_status,
-                claim_age_days=claim_age_days,
-                service_tier=service_tier,
-                monthly_invoice_usd=monthly_invoice_usd,
-                observed_uptime_pct=observed_uptime_pct,
-                prior_credits_usd=prior_credits_usd,
-            )
-            decision = self._policy_store.evaluate_claim(
-                policy_id=self._config.default_policy_id,
-                context=eval_context,
-                claimed_credit_usd=args.claimed_credit_usd,
-            )
+            prior_credits_usd, eval_context, decision = self._evaluate_against_ledger(call)
 
             if (
                 not self._approval_gate.requires_approval(decision)
@@ -597,47 +524,48 @@ class GuardMCPServer:
                 )
 
             if record.status == ApprovalStatus.PENDING:
-                return self._approval_gate.build_input_required_result(
-                    approval_id=record.approval_id,
-                    decision=decision,
-                )
+                return self._pause_for_approval(call, decision, eval_context, record.approval_id)
 
             if record.status == ApprovalStatus.DECLINED:
-                decline_reason = record.reason or "Human approver declined SLA credit issuance."
-                payload = self._build_decision_payload(
-                    trace_id=args.trace_id,
-                    step_status=step_status,
-                    decision=decision,
-                    observed_uptime_pct=observed_uptime_pct,
-                    settlement=None,
-                    outcome_override=PolicyDecisionOutcome.DENY,
-                    reason_override=decline_reason,
+                return self._conclude(
+                    call,
+                    decision,
+                    eval_context,
+                    outcome=PolicyDecisionOutcome.DENY,
+                    reason=record.reason or "Human approver declined SLA credit issuance.",
+                    approval_id=record.approval_id,
                     approver_id=record.approver_subject,
                     approval_verified=True,
                 )
-                return types.CallToolResult(
-                    content=[
-                        types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))
-                    ],
-                    structured_content=payload,
-                    is_error=False,
-                )
 
+            settle = partial(
+                self._consume_and_settle,
+                call,
+                record=record,
+                decision=decision,
+                expected_settled_total_usd=prior_credits_usd,
+            )
             try:
-                return self._consume_and_settle_approved(
-                    principal=principal,
-                    args=args,
-                    step_status=step_status,
-                    decision=decision,
-                    eval_context=eval_context,
-                    expected_settled_total_usd=prior_credits_usd,
-                    observed_uptime_pct=observed_uptime_pct,
-                    record=record,
+                return self._conclude(
+                    call,
+                    decision,
+                    eval_context,
+                    outcome=PolicyDecisionOutcome.ALLOW,
+                    reason=record.reason or "Human approver authorized SLA credit issuance.",
+                    approval_id=record.approval_id,
+                    approver_id=record.approver_subject,
+                    approval_verified=True,
+                    settle=settle,
                 )
+            except DuplicateSettlementError:
+                return self._conclude_duplicate_claim(call)
             except StaleSettledTotalError:
                 continue
 
-        raise CreditLedgerError(
+        raise self._settled_total_unstable_error()
+
+    def _settled_total_unstable_error(self) -> CreditLedgerError:
+        return CreditLedgerError(
             EngineErrorCode.LEDGER_SETTLEMENT_ERROR,
             "Settled total kept changing during settlement; no credit was issued",
             {
@@ -646,55 +574,44 @@ class GuardMCPServer:
             },
         )
 
-    def _consume_and_settle_approved(
+    def _evaluate_against_ledger(
         self,
+        call: _ClaimCall,
+    ) -> tuple[Decimal, dict[str, object], PolicyEvaluationDecision]:
+        """Return the settled total, the evaluation context built on it, and the decision."""
+        prior_credits_usd = self._credit_ledger.settled_total(
+            call.args.account_id,
+            call.args.billing_period,
+        )
+        eval_context = {**call.facts_context, "prior_credits_applied_usd": prior_credits_usd}
+        decision = self._policy_store.evaluate_claim(
+            policy_id=self._config.default_policy_id,
+            context=eval_context,
+            claimed_credit_usd=call.args.claimed_credit_usd,
+        )
+        return prior_credits_usd, eval_context, decision
+
+    def _consume_and_settle(
+        self,
+        call: _ClaimCall,
         *,
-        principal: AuthenticatedPrincipal,
-        args: EvaluateSlaCreditArgs,
-        step_status: StepBudgetStatus,
-        decision: PolicyEvaluationDecision,
-        eval_context: Mapping[str, object],
-        expected_settled_total_usd: Decimal,
-        observed_uptime_pct: Decimal | None,
         record: ApprovalRecord,
-    ) -> types.CallToolResult:
-        approve_reason = record.reason or "Human approver authorized SLA credit issuance."
-        matched_rule_id, decision_code = self._resolve_audit_rule_and_code(decision)
-        prospective_payload = self._format_decision_dict(
-            trace_id=args.trace_id,
-            step_status=step_status,
-            decision=decision,
-            observed_uptime_pct=observed_uptime_pct,
-            executed=True,
-            outcome_override=PolicyDecisionOutcome.ALLOW,
-            reason_override=approve_reason,
-            approver_id=record.approver_subject,
-            approval_verified=True,
-        )
-        audit_entry = AuditLogEntry(
-            scope_id=decision.policy_id,
-            matched_rule_id=matched_rule_id,
-            decision_code=decision_code,
-            outcome=str(PolicyDecisionOutcome.ALLOW),
-            gross_credit_usd=decision.gross_credit_usd,
-            net_credit_usd=decision.net_credit_usd,
-            requires_human_approval=decision.requires_human_approval,
-            approval_verified=True,
-            approver_id=record.approver_subject,
-            evaluation_context=eval_context,
-            decision_payload=prospective_payload,
-        )
+        decision: PolicyEvaluationDecision,
+        expected_settled_total_usd: Decimal,
+        audit_entry: AuditLogEntry,
+    ) -> SettlementResult:
         try:
-            consumed, settlement = self._approval_repository.consume_and_settle(
+            _consumed, settlement = self._approval_repository.consume_and_settle(
                 record.approval_id,
                 ledger=self._credit_ledger,
-                account_id=args.account_id,
-                incident_id=args.incident_id,
-                billing_period=args.billing_period,
+                account_id=call.args.account_id,
+                incident_id=call.args.incident_id,
+                billing_period=call.args.billing_period,
                 net_credit_usd=decision.net_credit_usd,
                 expected_settled_total_usd=expected_settled_total_usd,
-                trace_id=args.trace_id,
-                principal_subject=principal.subject,
+                trace_id=call.args.trace_id,
+                tenant_id=call.principal.tenant_id,
+                principal_subject=call.principal.subject,
                 audit_entry=audit_entry,
             )
         except ApprovalConflictError as exc:
@@ -715,35 +632,7 @@ class GuardMCPServer:
                 message="Approval state is not eligible for execution",
                 data={"code": str(MCPGuardErrorCode.APPROVAL_INVALID)},
             ) from exc
-        except DuplicateSettlementError:
-            return self._build_duplicate_claim_result(
-                trace_id=args.trace_id,
-                step_status=step_status,
-                observed_uptime_pct=observed_uptime_pct,
-            )
-
-        if not isinstance(settlement, SettlementResult) or not settlement.settlement_id:
-            raise CreditLedgerError(
-                EngineErrorCode.LEDGER_SETTLEMENT_ERROR,
-                "CreditLedger.settle did not return a valid SettlementResult",
-            )
-
-        payload = self._build_decision_payload(
-            trace_id=args.trace_id,
-            step_status=step_status,
-            decision=decision,
-            observed_uptime_pct=observed_uptime_pct,
-            settlement=settlement,
-            outcome_override=PolicyDecisionOutcome.ALLOW,
-            reason_override=approve_reason,
-            approver_id=consumed.approver_subject,
-            approval_verified=True,
-        )
-        return types.CallToolResult(
-            content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
-            structured_content=payload,
-            is_error=False,
-        )
+        return settlement
 
     def _resolve_audit_rule_and_code(
         self,
@@ -761,194 +650,69 @@ class GuardMCPServer:
         )
         return matched_rule_id, decision_code
 
-    def _build_duplicate_claim_result(
-        self,
-        *,
-        trace_id: str,
-        step_status: StepBudgetStatus,
-        observed_uptime_pct: Decimal | None,
-    ) -> types.CallToolResult:
+    def _conclude_duplicate_claim(self, call: _ClaimCall) -> types.CallToolResult:
         policy = self._policy_store.get_policy(self._config.default_policy_id)
-        duplicate_decision = PolicyEvaluationDecision(
+        decision = PolicyEvaluationDecision(
             policy_id=policy.policy_id,
             policy_version=policy.version,
             outcome=PolicyDecisionOutcome.DENY,
             reason=self.DUPLICATE_CLAIM_REASON,
             matched_rule_id=self.DUPLICATE_CLAIM_RULE_ID,
         )
-        payload = self._build_decision_payload(
-            trace_id=trace_id,
-            step_status=step_status,
-            decision=duplicate_decision,
-            observed_uptime_pct=observed_uptime_pct,
-            settlement=None,
-        )
-        return types.CallToolResult(
-            content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
-            structured_content=payload,
-            is_error=False,
-        )
+        # The policy is not evaluated for a settled claim, so there are no prior credits to log.
+        return self._conclude(call, decision, call.facts_context)
 
-    def _build_declined_claim_result(
+    def _pause_for_approval(
         self,
-        *,
-        trace_id: str,
-        step_status: StepBudgetStatus,
-        decision: PolicyEvaluationDecision,
-        observed_uptime_pct: Decimal | None,
-    ) -> types.CallToolResult:
-        """Deny without approver identity or reason: the caller may not be the requester."""
-        payload = self._build_decision_payload(
-            trace_id=trace_id,
-            step_status=step_status,
-            decision=decision.model_copy(update={"matched_rule_id": self.DECLINED_CLAIM_RULE_ID}),
-            observed_uptime_pct=observed_uptime_pct,
-            settlement=None,
-            outcome_override=PolicyDecisionOutcome.DENY,
-            reason_override=self.DECLINED_CLAIM_REASON,
-        )
-        return types.CallToolResult(
-            content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
-            structured_content=payload,
-            is_error=False,
-        )
-
-    def _settle_and_build_allow_result(
-        self,
-        *,
-        principal: AuthenticatedPrincipal,
-        args: EvaluateSlaCreditArgs,
-        step_status: StepBudgetStatus,
+        call: _ClaimCall,
         decision: PolicyEvaluationDecision,
         eval_context: Mapping[str, object],
-        expected_settled_total_usd: Decimal,
-        observed_uptime_pct: Decimal | None,
-        approval_id: str | None,
-        approver_id: str | None,
-        approval_verified: bool,
-        reason_override: str | None = None,
+        approval_id: str,
+    ) -> types.InputRequiredResult:
+        # The gate's threshold can be lower than the policy's, whose own outcome is then allow.
+        self._conclude(
+            call,
+            decision.model_copy(update={"requires_human_approval": True}),
+            eval_context,
+            outcome=PolicyDecisionOutcome.APPROVAL_REQUIRED,
+            approval_id=approval_id,
+        )
+        return self._approval_gate.build_input_required_result(
+            approval_id=approval_id,
+            decision=decision,
+        )
+
+    def _conclude(
+        self,
+        call: _ClaimCall,
+        decision: PolicyEvaluationDecision,
+        eval_context: Mapping[str, object],
+        *,
+        outcome: PolicyDecisionOutcome | None = None,
+        reason: str | None = None,
+        approval_id: str | None = None,
+        approver_id: str | None = None,
+        approval_verified: bool = False,
+        settle: Callable[..., SettlementResult] | None = None,
     ) -> types.CallToolResult:
-        matched_rule_id, decision_code = self._resolve_audit_rule_and_code(decision)
-        prospective_payload = self._format_decision_dict(
-            trace_id=args.trace_id,
-            step_status=step_status,
-            decision=decision,
-            observed_uptime_pct=observed_uptime_pct,
-            executed=True,
-            outcome_override=PolicyDecisionOutcome.ALLOW,
-            reason_override=reason_override,
-            approver_id=approver_id,
-            approval_verified=approval_verified,
-        )
-        audit_entry = AuditLogEntry(
-            scope_id=decision.policy_id,
-            matched_rule_id=matched_rule_id,
-            decision_code=decision_code,
-            outcome=str(PolicyDecisionOutcome.ALLOW),
-            gross_credit_usd=decision.gross_credit_usd,
-            net_credit_usd=decision.net_credit_usd,
-            requires_human_approval=decision.requires_human_approval,
-            approval_verified=approval_verified,
-            approver_id=approver_id,
-            evaluation_context=eval_context,
-            decision_payload=prospective_payload,
-        )
-        try:
-            settlement = self._credit_ledger.settle(
-                account_id=args.account_id,
-                incident_id=args.incident_id,
-                billing_period=args.billing_period,
-                net_credit_usd=decision.net_credit_usd,
-                expected_settled_total_usd=expected_settled_total_usd,
-                trace_id=args.trace_id,
-                principal_subject=principal.subject,
-                approval_id=approval_id,
-                audit_entry=audit_entry,
-            )
-        except DuplicateSettlementError:
-            return self._build_duplicate_claim_result(
-                trace_id=args.trace_id,
-                step_status=step_status,
-                observed_uptime_pct=observed_uptime_pct,
-            )
+        """Write the one audit row of a decision, then return the decision as a tool result.
 
-        if not isinstance(settlement, SettlementResult) or not settlement.settlement_id:
-            raise CreditLedgerError(
-                EngineErrorCode.LEDGER_SETTLEMENT_ERROR,
-                "CreditLedger.settle did not return a valid SettlementResult",
-            )
-
-        payload = self._build_decision_payload(
-            trace_id=args.trace_id,
-            step_status=step_status,
-            decision=decision,
-            observed_uptime_pct=observed_uptime_pct,
-            settlement=settlement,
-            outcome_override=PolicyDecisionOutcome.ALLOW,
-            reason_override=reason_override,
-            approver_id=approver_id,
-            approval_verified=approval_verified,
-        )
-        return types.CallToolResult(
-            content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
-            structured_content=payload,
-            is_error=False,
-        )
-
-    @classmethod
-    def _build_decision_payload(
-        cls,
-        *,
-        trace_id: str,
-        step_status: StepBudgetStatus,
-        decision: PolicyEvaluationDecision,
-        observed_uptime_pct: Decimal | None,
-        settlement: SettlementResult | None,
-        outcome_override: PolicyDecisionOutcome | None = None,
-        reason_override: str | None = None,
-        approver_id: str | None = None,
-        approval_verified: bool = False,
-    ) -> dict[str, object]:
-        executed = isinstance(settlement, SettlementResult) and bool(settlement.settlement_id)
-        return cls._format_decision_dict(
-            trace_id=trace_id,
-            step_status=step_status,
-            decision=decision,
-            observed_uptime_pct=observed_uptime_pct,
-            executed=executed,
-            outcome_override=outcome_override,
-            reason_override=reason_override,
-            approver_id=approver_id,
-            approval_verified=approval_verified,
-        )
-
-    @staticmethod
-    def _format_decision_dict(
-        *,
-        trace_id: str,
-        step_status: StepBudgetStatus,
-        decision: PolicyEvaluationDecision,
-        observed_uptime_pct: Decimal | None,
-        executed: bool,
-        outcome_override: PolicyDecisionOutcome | None = None,
-        reason_override: str | None = None,
-        approver_id: str | None = None,
-        approval_verified: bool = False,
-    ) -> dict[str, object]:
-        outcome = outcome_override if outcome_override is not None else decision.outcome
+        Every result that carries a decision must go through here. If the audit row cannot be
+        written, this raises and there is no result. Only settle issues a credit: it receives
+        audit_entry and writes the row in the settlement transaction. Without settle, the row is
+        written on its own.
+        """
         payload: dict[str, object] = {
-            "trace_id": trace_id,
+            "trace_id": call.args.trace_id,
             "policy_id": decision.policy_id,
             "policy_version": decision.policy_version,
-            "outcome": str(outcome),
-            "executed": executed,
-            "reason": reason_override if reason_override is not None else decision.reason,
+            "outcome": str(outcome if outcome is not None else decision.outcome),
+            "executed": settle is not None,
+            "reason": reason if reason is not None else decision.reason,
             "matched_rule_id": decision.matched_rule_id,
             "matched_tier_id": decision.matched_tier_id,
             "sla_breached": decision.sla_breached,
-            "observed_uptime_pct": (
-                str(observed_uptime_pct) if observed_uptime_pct is not None else None
-            ),
+            "observed_uptime_pct": str(call.facts_context["observed_uptime_pct"]),
             "gross_credit_usd": str(decision.gross_credit_usd),
             "net_credit_usd": str(decision.net_credit_usd),
             "max_monthly_cap_usd": str(decision.max_monthly_cap_usd),
@@ -957,14 +721,52 @@ class GuardMCPServer:
             "requires_human_approval": decision.requires_human_approval,
             "approval_verified": approval_verified,
             "step_budget": {
-                "current_step": step_status.current_step,
-                "max_steps": step_status.max_steps,
-                "remaining_steps": step_status.remaining_steps,
+                "current_step": call.step_status.current_step,
+                "max_steps": call.step_status.max_steps,
+                "remaining_steps": call.step_status.remaining_steps,
             },
         }
         if approver_id is not None:
             payload["approver_id"] = approver_id
-        return payload
+
+        matched_rule_id, decision_code = self._resolve_audit_rule_and_code(decision)
+        audit_entry = AuditLogEntry(
+            trace_id=call.args.trace_id,
+            tenant_id=call.principal.tenant_id,
+            principal_subject=call.principal.subject,
+            account_id=call.args.account_id,
+            incident_id=call.args.incident_id,
+            billing_period=call.args.billing_period,
+            scope_id=decision.policy_id,
+            matched_rule_id=matched_rule_id,
+            decision_code=decision_code,
+            outcome=str(payload["outcome"]),
+            gross_credit_usd=decision.gross_credit_usd,
+            net_credit_usd=decision.net_credit_usd,
+            requires_human_approval=decision.requires_human_approval,
+            approval_verified=approval_verified,
+            approver_id=approver_id,
+            evaluation_context=eval_context,
+            # The approval id links this row to the approver's decision; the client's payload,
+            # which may go to another requester, does not contain it.
+            decision_payload=(
+                payload if approval_id is None else {**payload, "approval_id": approval_id}
+            ),
+        )
+        if settle is None:
+            self._credit_ledger.record_audit(audit_entry)
+        else:
+            settlement = settle(audit_entry=audit_entry)
+            if not isinstance(settlement, SettlementResult) or not settlement.settlement_id:
+                raise CreditLedgerError(
+                    EngineErrorCode.LEDGER_SETTLEMENT_ERROR,
+                    "CreditLedger.settle did not return a valid SettlementResult",
+                )
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=json.dumps(payload, sort_keys=True))],
+            structured_content=payload,
+            is_error=False,
+        )
 
 
 def create_app(
@@ -1044,6 +846,7 @@ def create_app(
             approver_scope=resolved_config.approver_scope,
             token_verifier=resolved_verifier,
             approval_repository=guard.approval_repository,
+            credit_ledger=guard.credit_ledger,
             transport_security=transport_security,
             now_fn=now_fn,
         ).build_router()

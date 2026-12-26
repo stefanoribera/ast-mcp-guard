@@ -21,6 +21,12 @@ from ast_mcp_guard.engine.errors import (
     EngineErrorCode,
     NumericVerificationError,
 )
+from ast_mcp_guard.engine.policy_store import (
+    PolicyDecisionOutcome,
+    PolicyEvaluationDecision,
+    PolicyStore,
+)
+from ast_mcp_guard.facts import OutageCause
 
 
 def _lit(value: object) -> dict[str, object]:
@@ -619,7 +625,6 @@ def test_policy_store_load_validation_and_guard_rules() -> None:
     import json
 
     from ast_mcp_guard.engine.errors import PolicyStoreError
-    from ast_mcp_guard.engine.policy_store import PolicyDecisionOutcome, PolicyStore
 
     policy_path = Path(__file__).resolve().parents[1] / "policies" / "finops_sla_v1.json"
     store = PolicyStore.from_file(policy_path)
@@ -657,7 +662,7 @@ def test_policy_store_load_validation_and_guard_rules() -> None:
 
     base_ctx: dict[str, object] = {
         "incident_verified": True,
-        "outage_cause": "provider_region_outage",
+        "outage_cause": "provider_network_failure",
         "account_status": "active",
         "claim_age_days": 5,
         "service_tier": "enterprise_critical",
@@ -667,7 +672,7 @@ def test_policy_store_load_validation_and_guard_rules() -> None:
 
     guard_cases = [
         ({"incident_verified": False}, "deny_unverified_incident"),
-        ({"outage_cause": "scheduled_maintenance"}, "deny_excluded_outage_cause"),
+        ({"outage_cause": "scheduled_maintenance"}, "deny_non_eligible_outage_cause"),
         ({"account_status": "suspended"}, "deny_inactive_account"),
         ({"claim_age_days": 31}, "deny_expired_claim_window"),
         ({"service_tier": "free_trial"}, "deny_free_trial_tier"),
@@ -677,3 +682,41 @@ def test_policy_store_load_validation_and_guard_rules() -> None:
         assert decision.outcome == PolicyDecisionOutcome.DENY
         assert decision.matched_rule_id == expected_rule
         assert decision.net_credit_usd == Decimal("0.00")
+
+
+def test_outage_cause_rule_is_an_allowlist() -> None:
+    """Only the three provider failures pass the cause rule; anything else is denied by it."""
+    store = PolicyStore.from_file(
+        Path(__file__).resolve().parents[1] / "policies" / "finops_sla_v1.json"
+    )
+    eligible = {
+        OutageCause.PROVIDER_INFRASTRUCTURE_FAILURE,
+        OutageCause.PROVIDER_NETWORK_FAILURE,
+        OutageCause.PROVIDER_CONTROL_PLANE_FAILURE,
+    }
+    denied_causes: list[str] = [cause.value for cause in OutageCause if cause not in eligible]
+    assert len(denied_causes) == len(OutageCause) - 3
+
+    def evaluate(cause: str) -> PolicyEvaluationDecision:
+        return store.evaluate_claim(
+            "finops_sla_v1",
+            {
+                "incident_verified": True,
+                "outage_cause": cause,
+                "account_status": "active",
+                "claim_age_days": 5,
+                "service_tier": "enterprise_critical",
+                "observed_uptime_pct": Decimal("99.95"),
+                "monthly_invoice_usd": Decimal("1000.00"),
+            },
+        )
+
+    for cause in eligible:
+        assert evaluate(cause.value).outcome == PolicyDecisionOutcome.ALLOW, cause
+    # Values the enum does not have yet, and near misses of eligible ones, are not eligible.
+    unknown_causes = ["provider_region_outage", "", "Provider_Network_Failure"]
+    for unlisted in [*denied_causes, *unknown_causes]:
+        decision = evaluate(unlisted)
+        assert decision.outcome == PolicyDecisionOutcome.DENY, unlisted
+        assert decision.matched_rule_id == "deny_non_eligible_outage_cause", unlisted
+        assert decision.reason == "Outage cause is not eligible for SLA credits."

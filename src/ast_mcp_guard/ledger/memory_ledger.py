@@ -11,6 +11,7 @@ from ast_mcp_guard.ledger.ports import (
     AuditLogEntry,
     DuplicateSettlementError,
     LedgerValidator,
+    NormalizedAuditData,
     RecordedAuditRow,
     SettlementResult,
     StaleSettledTotalError,
@@ -18,7 +19,11 @@ from ast_mcp_guard.ledger.ports import (
 
 
 class InMemoryCreditLedger:
-    """In-memory CreditLedger enforcing atomic settlement + audit logging under a lock."""
+    """In-memory CreditLedger enforcing atomic settlement + audit logging under a lock.
+
+    It records the same audit rows as the PostgreSQL ledger, but without a hash chain: the rows
+    live and die with the process, so there is nothing to verify later.
+    """
 
     def __init__(
         self,
@@ -73,6 +78,7 @@ class InMemoryCreditLedger:
         net_credit_usd: Decimal,
         expected_settled_total_usd: Decimal,
         trace_id: str,
+        tenant_id: str,
         principal_subject: str,
         approval_id: str | None = None,
         audit_entry: AuditLogEntry | None = None,
@@ -86,6 +92,7 @@ class InMemoryCreditLedger:
         inc = LedgerValidator.require_non_empty_str(incident_id, "incident_id")
         period = LedgerValidator.require_non_empty_str(billing_period, "billing_period")
         trace = LedgerValidator.require_non_empty_str(trace_id, "trace_id")
+        tenant = LedgerValidator.require_non_empty_str(tenant_id, "tenant_id")
         subject = LedgerValidator.require_non_empty_str(principal_subject, "principal_subject")
         approval = LedgerValidator.validate_optional_str(approval_id, "approval_id")
         quantized_net = LedgerValidator.validate_settlement_amount(
@@ -96,9 +103,10 @@ class InMemoryCreditLedger:
             expected_settled_total_usd,
             "expected_settled_total_usd",
         )
-        normalized_audit = LedgerValidator.normalize_audit_entry(
+        normalized_audit = LedgerValidator.normalize_settlement_audit(
             audit_entry,
             default_scope_id=self._default_scope_id,
+            tenant_id=tenant,
             account_id=acct,
             incident_id=inc,
             billing_period=period,
@@ -127,25 +135,24 @@ class InMemoryCreditLedger:
                 approval_id=approval,
                 settled_at=now_utc,
             )
-            audit_row = RecordedAuditRow(
+            self._append_audit_locked(normalized_audit, now_utc)
+            self._settlements[key] = settlement
+            return settlement
+
+    def record_audit(self, audit_entry: AuditLogEntry) -> None:
+        """Append the audit row of a decision that settles nothing."""
+        normalized_audit = LedgerValidator.normalize_audit_entry(audit_entry)
+        with self._lock:
+            self._append_audit_locked(normalized_audit, self._now_fn().astimezone(UTC))
+
+    def _append_audit_locked(self, data: NormalizedAuditData, now_utc: datetime) -> None:
+        self._audit_log.append(
+            RecordedAuditRow.from_normalized(
+                data,
                 audit_id=str(uuid.uuid7()),
-                trace_id=trace,
-                scope_id=normalized_audit.scope_id,
-                matched_rule_id=normalized_audit.matched_rule_id,
-                decision_code=normalized_audit.decision_code,
-                outcome=normalized_audit.outcome,
-                gross_credit_usd=normalized_audit.gross_credit_usd,
-                net_credit_usd=normalized_audit.net_credit_usd,
-                requires_human_approval=normalized_audit.requires_human_approval,
-                approval_verified=normalized_audit.approval_verified,
-                approver_id=normalized_audit.approver_id,
-                evaluation_context_json=normalized_audit.evaluation_context_json,
-                decision_payload_json=normalized_audit.decision_payload_json,
                 evaluated_at=now_utc,
             )
-            self._settlements[key] = settlement
-            self._audit_log.append(audit_row)
-            return settlement
+        )
 
     def audit_rows(self) -> tuple[RecordedAuditRow, ...]:
         """Return a thread-safe snapshot of recorded immutable audit log rows."""

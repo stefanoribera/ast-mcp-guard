@@ -3,11 +3,14 @@
 The whole module is skipped unless AST_MCP_GUARD_TEST_POSTGRES_ADMIN_DSN holds a superuser
 DSN (postgresql:// URI) of a disposable PostgreSQL 18 server. A fresh database is created
 from db/00_roles.sql .. db/04_approvals_schema.sql exactly as shipped and dropped afterwards.
-The application under test always connects as the least-privilege role ast_guard_app; the
-admin connection is used only to build the schema, seed facts, and inspect stored rows.
+The application under test always connects as the least-privilege role ast_guard_app, and the
+audit verifier as a role that may only read the audit log. The admin connection is used only to
+build the schema, seed facts, inspect stored rows, and tamper with private database copies.
 """
 
+import hashlib
 import importlib.util
+import json
 import os
 import secrets
 import sys
@@ -16,13 +19,14 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import psycopg
 import pytest
@@ -38,7 +42,15 @@ from ast_mcp_guard.approvals import (
     ApprovalStatus,
     PostgresApprovalRepository,
 )
-from ast_mcp_guard.ledger import PostgresCreditLedger
+from ast_mcp_guard.engine.policy_store import PolicyStore
+from ast_mcp_guard.ledger import (
+    AuditChain,
+    AuditLogEntry,
+    LedgerValidator,
+    PostgresCreditLedger,
+    RecordedAuditRow,
+)
+from ast_mcp_guard.ledger.verify_audit import main as verify_audit
 from ast_mcp_guard.mcp.config import MCPServerConfig
 from ast_mcp_guard.mcp.server import create_app
 
@@ -88,6 +100,40 @@ class PostgresEnv:
 
     admin_conninfo: str
     app_dsn: str
+    audit_dsn: str
+    audit_key: SecretStr
+
+    def on_database(self, database: str) -> PostgresEnv:
+        """Return the same roles and audit key for another database of this server."""
+        return replace(
+            self,
+            admin_conninfo=make_conninfo(self.admin_conninfo, dbname=database),
+            app_dsn=urlsplit(self.app_dsn)._replace(path=f"/{database}").geturl(),
+            audit_dsn=urlsplit(self.audit_dsn)._replace(path=f"/{database}").geturl(),
+        )
+
+    def ledger(self) -> PostgresCreditLedger:
+        """Return a ledger that connects as the application role."""
+        return PostgresCreditLedger(self.app_dsn, audit_hmac_key=self.audit_key)
+
+    def verify_audit(self, *arguments: str) -> int:
+        """Run the verifier command and return its exit code."""
+        return verify_audit(
+            arguments,
+            env={
+                "AST_MCP_GUARD_AUDIT_DSN": self.audit_dsn,
+                "AST_MCP_GUARD_AUDIT_HMAC_KEY": self.audit_key.get_secret_value(),
+            },
+        )
+
+    def chain_head(self) -> tuple[int, str]:
+        """Return (chain_seq, SEQ:HEX) of the newest audit row."""
+        ((seq, row_hash),) = self.query(
+            "SELECT chain_seq, encode(row_hash, 'hex') FROM execution_audit_log "
+            "ORDER BY chain_seq DESC LIMIT 1"
+        )
+        assert isinstance(seq, int)
+        return seq, f"{seq}:{row_hash}"
 
     def query(self, statement: str, params: Sequence[object] = ()) -> list[tuple[object, ...]]:
         """Run a parameterised statement as the admin user and return all rows."""
@@ -122,7 +168,7 @@ class PostgresEnv:
         """Return (trace_id, outcome, net_credit_usd, approval_verified, approver_id) rows."""
         return self.query(
             "SELECT trace_id, outcome, net_credit_usd, approval_verified, approver_id "
-            "FROM execution_audit_log WHERE trace_id = ANY(%s) ORDER BY evaluated_at, audit_id",
+            "FROM execution_audit_log WHERE trace_id = ANY(%s) ORDER BY chain_seq",
             (list(trace_ids),),
         )
 
@@ -160,6 +206,8 @@ def pg_env() -> Iterator[PostgresEnv]:
     admin_params = conninfo_to_dict(admin_dsn)
     database = f"amg_it_{secrets.token_hex(8)}"
     app_password = secrets.token_hex(24)
+    auditor = f"{database}_auditor"
+    auditor_password = secrets.token_hex(24)
     host = str(admin_params.get("host") or "localhost")
     port = str(admin_params.get("port") or "5432")
 
@@ -175,11 +223,21 @@ def pg_env() -> Iterator[PostgresEnv]:
                     sql.Identifier(APP_ROLE), sql.Literal(app_password)
                 )
             )
+            conn.execute(
+                sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                    sql.Identifier(auditor), sql.Literal(auditor_password)
+                )
+            )
+            conn.execute(
+                sql.SQL("GRANT SELECT ON execution_audit_log TO {}").format(sql.Identifier(auditor))
+            )
         yield PostgresEnv(
             admin_conninfo=admin_conninfo,
             app_dsn=(
                 f"postgresql://{APP_ROLE}:{quote(app_password, safe='')}@{host}:{port}/{database}"
             ),
+            audit_dsn=f"postgresql://{auditor}:{auditor_password}@{host}:{port}/{database}",
+            audit_key=SecretStr(secrets.token_hex(32)),
         )
     finally:
         with psycopg.connect(admin_dsn, autocommit=True) as server:
@@ -187,6 +245,7 @@ def pg_env() -> Iterator[PostgresEnv]:
                 sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(database))
             )
             server.execute(sql.SQL("ALTER ROLE {} PASSWORD NULL").format(sql.Identifier(APP_ROLE)))
+            server.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(auditor)))
 
 
 @pytest.fixture(scope="session")
@@ -200,6 +259,7 @@ def _config(pg_env: PostgresEnv, harness: Any, **overrides: object) -> MCPServer
     settings = {
         **harness.config.model_dump(),
         "postgres_dsn": SecretStr(pg_env.app_dsn),
+        "audit_hmac_key": pg_env.audit_key,
         **overrides,
     }
     return MCPServerConfig(**settings)
@@ -213,6 +273,8 @@ def _seed_account(
     incidents: int,
     service_tier: str = "enterprise_critical",
     downtime_minutes: int = 60,
+    status: str = "active",
+    cause: str = "provider_network_failure",
 ) -> SeededAccount:
     """Seed one tenant-alpha account, its invoice, and incidents closed two days ago."""
     period = harness.period
@@ -222,8 +284,8 @@ def _seed_account(
     with psycopg.connect(pg_env.admin_conninfo) as conn:
         conn.execute(
             "INSERT INTO accounts (account_id, tenant_id, status, service_tier) "
-            "VALUES (%s, %s, 'active', %s)",
-            (account_id, Contract.TENANT_ALPHA, service_tier),
+            "VALUES (%s, %s, %s, %s)",
+            (account_id, Contract.TENANT_ALPHA, status, service_tier),
         )
         conn.execute(
             "INSERT INTO invoices (account_id, billing_period, amount_usd) VALUES (%s, %s, %s)",
@@ -233,8 +295,8 @@ def _seed_account(
             conn.execute(
                 "INSERT INTO incidents (incident_id, account_id, verified, cause, closed_at, "
                 "billing_period, total_minutes, downtime_minutes) "
-                "VALUES (%s, %s, TRUE, 'provider_network_failure', %s, %s, 43200, %s)",
-                (incident_id, account_id, closed_at, period, downtime_minutes),
+                "VALUES (%s, %s, TRUE, %s, %s, %s, 43200, %s)",
+                (incident_id, account_id, cause, closed_at, period, downtime_minutes),
             )
     return SeededAccount(account_id=account_id, incident_ids=incident_ids)
 
@@ -257,8 +319,8 @@ def _run_concurrently[T](workers: Sequence[Callable[[], T]]) -> list[T]:
 class FirstReadBarrierLedger(PostgresCreditLedger):
     """PostgresCreditLedger whose first settled_total read waits for the racing instances."""
 
-    def __init__(self, dsn: str, *, barrier: threading.Barrier, default_scope_id: str) -> None:
-        super().__init__(dsn, default_scope_id=default_scope_id)
+    def __init__(self, dsn: str, *, barrier: threading.Barrier, audit_hmac_key: SecretStr) -> None:
+        super().__init__(dsn, audit_hmac_key=audit_hmac_key)
         self._barrier = barrier
         self._waited = False
 
@@ -292,7 +354,7 @@ def _racing_ledger_app(
         credit_ledger=FirstReadBarrierLedger(
             pg_env.app_dsn,
             barrier=barrier,
-            default_scope_id=config.default_policy_id,
+            audit_hmac_key=pg_env.audit_key,
         ),
     )
 
@@ -383,7 +445,8 @@ def test_autonomous_claim_settles_exactly_once(pg_env: PostgresEnv, harness: Any
         (incident_id, Decimal("400.00"), first_trace, None)
     ]
     assert pg_env.audit_rows([first_trace, second_trace]) == [
-        (first_trace, "allow", Decimal("400.00"), False, None)
+        (first_trace, "allow", Decimal("400.00"), False, None),
+        (second_trace, "deny", Decimal("0.00"), False, None),
     ]
 
 
@@ -438,8 +501,13 @@ def test_full_approval_workflow(pg_env: PostgresEnv, harness: Any) -> None:
     assert pg_env.ledger_rows(account.account_id) == [
         (incident_id, Decimal("1000.00"), trace_id, approval_id)
     ]
-    assert pg_env.audit_rows([trace_id]) == [
-        (trace_id, "allow", Decimal("1000.00"), True, "finops-approver-1")
+    # Two pauses, the approver's decision, and the settlement; the refused replay leaves no row.
+    decision_trace = f"approval:{approval_id}"
+    assert pg_env.audit_rows([trace_id, decision_trace]) == [
+        (trace_id, "approval_required", Decimal("1000.00"), False, None),
+        (trace_id, "approval_required", Decimal("1000.00"), False, None),
+        (decision_trace, "approved", Decimal("1000.00"), True, "finops-approver-1"),
+        (trace_id, "allow", Decimal("1000.00"), True, "finops-approver-1"),
     ]
 
 
@@ -498,7 +566,7 @@ def test_claim_after_cap_is_exhausted_is_denied_without_a_ledger_row(
     assert content.get("remaining_cap_usd") == "0.00"
     assert pg_env.ledger_rows(account_id) == rows_before
     assert pg_env.ledger_total(account_id) == Decimal("600.00")
-    assert pg_env.audit_rows([trace_id]) == []
+    assert pg_env.audit_rows([trace_id]) == [(trace_id, "deny", Decimal("0.00"), False, None)]
 
 
 def test_same_incident_settles_once_across_concurrent_instances(
@@ -534,7 +602,10 @@ def test_same_incident_settles_once_across_concurrent_instances(
     assert len(ledger_rows) == 1
     assert ledger_rows[0][:2] == (incident_id, Decimal("400.00"))
     assert ledger_rows[0][2] == executed[0].get("trace_id")
-    assert len(pg_env.audit_rows(trace_ids)) == 1
+    assert sorted(str(row[1]) for row in pg_env.audit_rows(trace_ids)) == [
+        "allow",
+        *["deny"] * (workers - 1),
+    ]
 
 
 def test_concurrent_first_round_calls_open_one_pending_approval(
@@ -616,7 +687,7 @@ def _new_record(
         incident_id=account.incident_ids[0],
         billing_period=harness.period,
         policy_id="finops_sla_v1",
-        policy_version="1.0.0",
+        policy_version="1.1.0",
         net_credit_usd=Decimal("1000.00"),
         status=ApprovalStatus.PENDING,
         approver_subject=None,
@@ -729,12 +800,17 @@ def test_concurrent_requests_after_a_decline_do_not_create_a_record(
     assert repo.open_claim_approval(same).approval_id == approval_id
     for changed in (
         replace(same, net_credit_usd=Decimal("999.99")),
-        replace(same, approval_id=str(uuid.uuid7()), policy_version="1.0.1"),
+        replace(same, approval_id=str(uuid.uuid7()), policy_version="1.1.1"),
     ):
         opened = repo.open_claim_approval(changed)
         assert opened.approval_id == changed.approval_id
         assert opened.status == ApprovalStatus.PENDING
-        repo.decide(opened.approval_id, approver_subject="finops-approver-1", approved=False)
+        repo.decide(
+            opened.approval_id,
+            ledger=pg_env.ledger(),
+            approver_subject="finops-approver-1",
+            approved=False,
+        )
 
 
 def test_approval_view_reads_the_stored_row(pg_env: PostgresEnv, harness: Any) -> None:
@@ -790,7 +866,7 @@ def test_approval_view_reads_the_stored_row(pg_env: PostgresEnv, harness: Any) -
         "billing_period": harness.period,
         "net_credit_usd": "1000.00",
         "policy_id": "finops_sla_v1",
-        "policy_version": "1.0.0",
+        "policy_version": "1.1.0",
         "requester_subject": "agent-1",
         "requester_client_id": "client-agent-1",
         "created_at": created_at.astimezone(UTC).isoformat(),
@@ -829,7 +905,12 @@ def test_approval_expiry_uses_the_database_clock_only(
     assert repo.get(stored.approval_id) == stored
 
     # A wrong application clock neither expires the approval early nor keeps it alive.
-    approved = repo.decide(stored.approval_id, approver_subject="finops-approver-1", approved=True)
+    approved = repo.decide(
+        stored.approval_id,
+        ledger=pg_env.ledger(),
+        approver_subject="finops-approver-1",
+        approved=True,
+    )
     assert approved.status == ApprovalStatus.APPROVED
     pg_env.wait_past_expiry(stored.approval_id)
     with pytest.raises(ApprovalConflictError) as expired_exc:
@@ -923,7 +1004,8 @@ def test_approved_approval_executes_once_across_concurrent_instances(
         (approval_id, "consumed", Decimal("1000.00"), "finops-approver-1")
     ]
     assert pg_env.audit_rows([trace_id]) == [
-        (trace_id, "allow", Decimal("1000.00"), True, "finops-approver-1")
+        (trace_id, "approval_required", Decimal("1000.00"), False, None),
+        (trace_id, "allow", Decimal("1000.00"), True, "finops-approver-1"),
     ]
 
 
@@ -980,3 +1062,465 @@ def test_app_role_cannot_rewrite_history_or_settle_zero(
 
     assert pg_env.ledger_rows(account.account_id) == ledger_before
     assert pg_env.audit_rows([trace_id]) == audit_before
+
+
+def test_seeded_policy_equals_the_policy_file(pg_env: PostgresEnv) -> None:
+    """The whole documents match; the seed and the file are two copies of one policy."""
+    seeded = PolicyStore.from_postgres(pg_env.app_dsn).get_policy("finops_sla_v1")
+    shipped = PolicyStore.from_file(REPO_ROOT / "policies" / "finops_sla_v1.json")
+    assert seeded.model_dump() == shipped.get_policy("finops_sla_v1").model_dump()
+
+
+def _run_every_decision(pg_env: PostgresEnv, harness: Any) -> list[tuple[object, ...]]:
+    """Take every exit that carries a decision; return the audit rows this must have written.
+
+    Rows are (principal, account, incident, trace, outcome, decision_code, matched_rule_id,
+    gross, net, approver).
+    """
+    expected: list[tuple[object, ...]] = []
+    approver = harness.mint(subject="finops-approver-1", scopes=(Contract.APPROVE_SCOPE,))
+    zero, thousand = Decimal("0.00"), Decimal("1000.00")
+    tier, high = "enterprise_critical_99_00_to_99_90", "require_human_approval_above_500_usd"
+
+    with _client(create_app(_config(pg_env, harness))) as client:
+
+        def claim(
+            account: SeededAccount,
+            *row: object,
+            incident: int = 0,
+            subject: str = "agent-1",
+            trace_id: str | None = None,
+            request_state: str | None = None,
+        ) -> dict[str, Any]:
+            trace = trace_id if trace_id is not None else _trace("event")
+            incident_id = account.incident_ids[incident]
+            _, payload = sec.call_tool(
+                client,
+                harness.mint(subject=subject),
+                harness.claim_args(account.account_id, incident_id, trace),
+                request_state=request_state,
+            )
+            assert sec.result_of(payload).get("isError") is not True, payload
+            expected.append((subject, account.account_id, incident_id, trace, *row))
+            return sec.result_of(payload)
+
+        def decide(account: SeededAccount, paused: dict[str, Any], *, approved: bool) -> None:
+            approval_id = paused["_meta"]["approval_id"]
+            assert (
+                sec.decide(client, approver, approval_id, approved=approved, reason="Café ✓") == 200
+            )
+            outcome = "approved" if approved else "declined"
+            expected.append(
+                (
+                    "finops-approver-1",
+                    account.account_id,
+                    account.incident_ids[0],
+                    f"approval:{approval_id}",
+                    *(outcome, "approver_decision", None, None, thousand, "finops-approver-1"),
+                )
+            )
+
+        def seed(invoice_usd: str = "2000.00", **options: Any) -> SeededAccount:
+            options.setdefault("incidents", 1)
+            return _seed_account(pg_env, harness, invoice_usd=invoice_usd, **options)
+
+        # 400.00 per incident against a cap of 600.00.
+        settled = seed(incidents=3)
+        gross = Decimal("400.00")
+        claim(settled, "allow", tier, tier, gross, gross, None)
+        claim(settled, "deny", "duplicate_claim", None, zero, zero, None, subject="agent-2")
+        claim(settled, "allow", tier, tier, gross, Decimal("200.00"), None, incident=1)
+        claim(settled, "deny", "monthly_cap_exhausted", tier, gross, zero, None, incident=2)
+
+        for rule, options in (
+            ("deny_non_eligible_outage_cause", {"cause": "scheduled_maintenance"}),
+            ("deny_inactive_account", {"status": "suspended"}),
+        ):
+            claim(seed(**options), "deny", rule, rule, zero, zero, None)
+        legacy = seed(service_tier="legacy_gold")
+        claim(legacy, "deny", "unsupported_service_tier", None, zero, zero, None)
+        claim(seed("0.00"), "deny", "zero_credit_amount", tier, zero, zero, None)
+        in_sla = seed(downtime_minutes=0)
+        claim(in_sla, "no_sla_breach", "no_sla_breach", None, zero, zero, None)
+
+        pause = ("approval_required", high, high, thousand, thousand, None)
+        for approved, outcome in ((True, "allow"), (False, "deny")):
+            large, trace_id = seed("5000.00"), _trace("event-large")
+            paused = claim(large, *pause, trace_id=trace_id)
+            retry = {"trace_id": trace_id, "request_state": paused["requestState"]}
+            claim(large, *pause, **retry)
+            decide(large, paused, approved=approved)
+            final = (outcome, high, high, thousand, thousand, "finops-approver-1")
+            claim(large, *final, **retry)
+        final = ("deny", "approval_declined", tier, thousand, thousand, None)
+        claim(large, *final, subject="agent-2")
+    return expected
+
+
+def test_every_decision_is_audited_and_the_chain_verifies(
+    pg_env: PostgresEnv,
+    harness: Any,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rows_before = pg_env.query("SELECT count(*) FROM execution_audit_log")[0][0]
+    assert isinstance(rows_before, int)
+    expected = _run_every_decision(pg_env, harness)
+
+    stored = pg_env.query(
+        "SELECT principal_subject, account_id, incident_id, trace_id, outcome, decision_code, "
+        "matched_rule_id, gross_credit_usd, net_credit_usd, approver_id "
+        "FROM execution_audit_log WHERE chain_seq > %s ORDER BY chain_seq",
+        (rows_before,),
+    )
+    assert stored == expected
+    assert pg_env.query(
+        "SELECT DISTINCT tenant_id, billing_period FROM execution_audit_log WHERE chain_seq > %s",
+        (rows_before,),
+    ) == [(Contract.TENANT_ALPHA, harness.period)]
+
+    head_seq, head = pg_env.chain_head()
+    assert head_seq == rows_before + len(expected)
+    assert pg_env.verify_audit("--expect-head", head) == 0
+    assert capsys.readouterr().out == f"Audit chain is intact: rows={head_seq} head={head}\n"
+
+    # The result does not depend on the session settings of the auditor's role or database.
+    options = quote("-c TimeZone=Asia/Kolkata -c DateStyle=German", safe="")
+    odd_session = replace(pg_env, audit_dsn=f"{pg_env.audit_dsn}?options={options}")
+    assert odd_session.verify_audit() == 0
+    wrong_key = replace(pg_env, audit_key=SecretStr(secrets.token_hex(32)))
+    assert wrong_key.verify_audit() == 1
+
+
+def _audit_entry(harness: Any, trace_id: str) -> AuditLogEntry:
+    """Return a denial of a claim that exists nowhere else."""
+    return AuditLogEntry(
+        trace_id=trace_id,
+        tenant_id=Contract.TENANT_ALPHA,
+        principal_subject="agent-1",
+        account_id="acct_AUDITCHAIN",
+        incident_id="inc_AUDITCHAIN",
+        billing_period=harness.period,
+        scope_id="finops_sla_v1",
+        decision_code="deny_inactive_account",
+        outcome="deny",
+        gross_credit_usd=Decimal("0.00"),
+        net_credit_usd=Decimal("0.00"),
+        evaluation_context={"account_status": "suspended", "claim_age_days": 2},
+        decision_payload={"reason": "Línea 1\nLínea 2 \U0001f4b6", "capped": False},
+    )
+
+
+def test_canonical_form_covers_every_audit_column(pg_env: PostgresEnv, harness: Any) -> None:
+    """A column added to the table but not to the hash could be changed unnoticed."""
+    columns = {
+        str(name)
+        for (name,) in pg_env.query(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = 'execution_audit_log'"
+        )
+    }
+    row = RecordedAuditRow.from_normalized(
+        LedgerValidator.normalize_audit_entry(_audit_entry(harness, "columns")),
+        audit_id=str(uuid.uuid7()),
+        evaluated_at=datetime.now(UTC),
+    )
+    canonical = json.loads(AuditChain.canonical_row(row, chain_seq=1, prev_hash=bytes(32)))
+    assert columns == {*canonical, "row_hash"}
+
+
+class UnkeyedChain(AuditChain):
+    """What an intruder without the key can compute: the right input, but no HMAC."""
+
+    def row_hash(self, row: RecordedAuditRow, *, chain_seq: int, prev_hash: bytes) -> bytes:
+        canonical = self.canonical_row(row, chain_seq=chain_seq, prev_hash=prev_hash)
+        return hashlib.sha256(canonical).digest()
+
+
+@contextmanager
+def _private_copy(pg_env: PostgresEnv) -> Iterator[PostgresEnv]:
+    """Yield a copy of the database to tamper with; the shared chain stays intact."""
+    source = str(conninfo_to_dict(pg_env.admin_conninfo)["dbname"])
+    copy = f"amg_it_{secrets.token_hex(8)}"
+    with psycopg.connect(os.environ[ADMIN_DSN_ENV], autocommit=True) as server:
+        server.execute(
+            sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(
+                sql.Identifier(copy), sql.Identifier(source)
+            )
+        )
+        try:
+            yield pg_env.on_database(copy)
+        finally:
+            server.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(copy)))
+
+
+@pytest.mark.parametrize(
+    ("changes", "problem", "rows_before_head"),
+    [
+        (
+            ["UPDATE {log} SET net_credit_usd = 0.01 WHERE chain_seq = %(head)s - 2"],
+            "changed row",
+            2,
+        ),
+        (
+            [
+                "UPDATE {log} SET decision_payload = decision_payload || "
+                "jsonb_build_object('reason', 'edited') WHERE chain_seq = %(head)s - 2"
+            ],
+            "changed row",
+            2,
+        ),
+        (["DELETE FROM {log} WHERE chain_seq = %(head)s - 1"], "missing row", 1),
+        (
+            [
+                "UPDATE {log} SET chain_seq = %(head)s + 9 WHERE chain_seq = %(head)s - 2",
+                "UPDATE {log} SET chain_seq = %(head)s - 2 WHERE chain_seq = %(head)s - 1",
+                "UPDATE {log} SET chain_seq = %(head)s - 1 WHERE chain_seq = %(head)s + 9",
+            ],
+            "broken link",
+            2,
+        ),
+    ],
+    ids=["changed-amount", "changed-payload", "deleted-row", "swapped-rows"],
+)
+def test_verifier_detects_tampering_by_the_database_owner(
+    pg_env: PostgresEnv,
+    harness: Any,
+    capsys: pytest.CaptureFixture[str],
+    changes: list[str],
+    problem: str,
+    rows_before_head: int,
+) -> None:
+    with _private_copy(pg_env) as copy:
+        for _ in range(4):
+            copy.ledger().record_audit(_audit_entry(harness, _trace("tamper")))
+        head, _ = copy.chain_head()
+        assert copy.verify_audit() == 0
+        capsys.readouterr()
+
+        with psycopg.connect(copy.admin_conninfo) as conn:
+            conn.execute("SET session_replication_role = replica")  # Turns the triggers off.
+            for change in changes:
+                statement = sql.SQL(change).format(log=sql.Identifier("execution_audit_log"))
+                assert conn.execute(statement, {"head": head}).rowcount == 1
+
+        assert copy.verify_audit() == 1
+        assert capsys.readouterr().out == (
+            f"Audit chain is broken: {problem} at seq {head - rows_before_head}\n"
+        )
+
+
+def test_verifier_detects_rows_written_without_the_key(
+    pg_env: PostgresEnv,
+    harness: Any,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The application role may insert, so only the key separates its rows from forged ones."""
+    other_key = SecretStr(secrets.token_hex(32))
+    for forging_chain in (UnkeyedChain(other_key), AuditChain(other_key)):
+        with _private_copy(pg_env) as copy:
+            copy.ledger().record_audit(_audit_entry(harness, _trace("genuine")))
+            head, _ = copy.chain_head()
+            with psycopg.connect(copy.app_dsn) as conn:
+                PostgresCreditLedger.record_audit_from_connection(
+                    conn,
+                    audit_chain=forging_chain,
+                    audit_entry=_audit_entry(harness, _trace("forged")),
+                )
+            assert copy.verify_audit() == 1
+            assert capsys.readouterr().out == (
+                f"Audit chain is broken: changed row at seq {head + 1}\n"
+            )
+
+
+def test_deleting_the_newest_row_is_only_detected_with_the_recorded_head(
+    pg_env: PostgresEnv,
+    harness: Any,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _private_copy(pg_env) as copy:
+        for _ in range(2):
+            copy.ledger().record_audit(_audit_entry(harness, _trace("truncated")))
+        seq, recorded_head = copy.chain_head()
+        with psycopg.connect(copy.admin_conninfo) as conn:
+            conn.execute("SET session_replication_role = replica")
+            conn.execute("DELETE FROM execution_audit_log WHERE chain_seq = %s", (seq,))
+
+        assert copy.verify_audit() == 0
+        capsys.readouterr()
+        assert copy.verify_audit("--expect-head", recorded_head) == 1
+        assert capsys.readouterr().out == f"Audit chain is broken: missing row at seq {seq}\n"
+
+        # A row written later takes the free position, but it has another hash.
+        copy.ledger().record_audit(_audit_entry(harness, _trace("replacement")))
+        assert copy.verify_audit("--expect-head", recorded_head) == 1
+        assert capsys.readouterr().out == f"Audit chain is broken: changed row at seq {seq}\n"
+
+
+def test_concurrent_instances_write_one_gapless_chain(pg_env: PostgresEnv, harness: Any) -> None:
+    """Settlements, denials, pauses, and decisions share the chain lock without a deadlock."""
+    config = _config(pg_env, harness)
+    agent = harness.mint(subject="agent-1")
+    approver = harness.mint(subject="finops-approver-1", scopes=(Contract.APPROVE_SCOPE,))
+    rounds = 4
+    # Two instances settle different incidents of one account, so they also contend for its lock.
+    shared = _seed_account(pg_env, harness, invoice_usd="2000.00", incidents=2 * rounds)
+    suspended = _seed_account(
+        pg_env, harness, invoice_usd="2000.00", incidents=rounds, status="suspended"
+    )
+    large = [
+        _seed_account(pg_env, harness, invoice_usd="5000.00", incidents=1)
+        for _ in range(2 * rounds)
+    ]
+    start = threading.Barrier(5)
+
+    def _claims(account: SeededAccount, incident_ids: Sequence[str]) -> Callable[[], None]:
+        def _worker() -> None:
+            with _client(create_app(config)) as client:
+                start.wait(timeout=WAIT_SECONDS)
+                for incident_id in incident_ids:
+                    _, payload = sec.call_tool(
+                        client,
+                        agent,
+                        harness.claim_args(account.account_id, incident_id, _trace("chain")),
+                    )
+                    assert sec.structured(payload).get("outcome") in ("allow", "deny"), payload
+
+        return _worker
+
+    def _approvals(accounts: Sequence[SeededAccount]) -> Callable[[], None]:
+        def _worker() -> None:
+            with _client(create_app(config)) as client:
+                start.wait(timeout=WAIT_SECONDS)
+                for account in accounts:
+                    arguments = harness.claim_args(
+                        account.account_id, account.incident_ids[0], _trace("chain-large")
+                    )
+                    _, first = sec.call_tool(client, agent, arguments)
+                    paused = sec.result_of(first)
+                    approval_id = paused["_meta"]["approval_id"]
+                    assert sec.decide(client, approver, approval_id, approved=True) == 200
+                    _, final = sec.call_tool(
+                        client, agent, arguments, request_state=paused["requestState"]
+                    )
+                    assert sec.was_executed(final), final
+
+        return _worker
+
+    (before,) = pg_env.query("SELECT count(*) FROM execution_audit_log")[0]
+    assert isinstance(before, int)
+    _run_concurrently(
+        [
+            _claims(shared, shared.incident_ids[:rounds]),
+            _claims(shared, shared.incident_ids[rounds:]),
+            _claims(suspended, suspended.incident_ids),
+            _approvals(large[:rounds]),
+            _approvals(large[rounds:]),
+        ]
+    )
+
+    # One row per claim, and three per approved claim: pause, decision, settlement.
+    head_seq, head = pg_env.chain_head()
+    assert head_seq == before + 3 * rounds + 3 * len(large)
+    assert pg_env.ledger_total(shared.account_id) == Decimal("600.00")
+    assert pg_env.verify_audit("--expect-head", head) == 0
+
+
+def test_app_role_reads_only_the_chain_columns_of_the_audit_log(
+    pg_env: PostgresEnv,
+    harness: Any,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pg_env.ledger().record_audit(_audit_entry(harness, _trace("privileges")))
+    seq, _ = pg_env.chain_head()
+    with psycopg.connect(pg_env.app_dsn, autocommit=True) as app_conn:
+        newest = app_conn.execute(
+            "SELECT chain_seq, length(row_hash) FROM execution_audit_log "
+            "ORDER BY chain_seq DESC LIMIT 1"
+        ).fetchone()
+        assert newest == (seq, 32)
+        for column in ("evaluation_context", "decision_payload", "account_id", "prev_hash", "*"):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                app_conn.execute(f"SELECT {column} FROM execution_audit_log")  # noqa: S608
+
+    # The server's own credentials are therefore not enough to run the verifier.
+    assert replace(pg_env, audit_dsn=pg_env.app_dsn).verify_audit() == 2
+    captured = capsys.readouterr()
+    assert captured.err == "Audit chain was not checked: InsufficientPrivilege\n"
+    assert captured.out == ""
+
+
+def test_nothing_is_decided_or_settled_while_the_audit_log_cannot_be_written(
+    pg_env: PostgresEnv,
+    harness: Any,
+) -> None:
+    large = _seed_account(pg_env, harness, invoice_usd="5000.00", incidents=1)
+    small = _seed_account(pg_env, harness, invoice_usd="2000.00", incidents=1)
+    suspended = _seed_account(
+        pg_env, harness, invoice_usd="2000.00", incidents=1, status="suspended"
+    )
+    agent = harness.mint(subject="agent-1")
+    approver = harness.mint(subject="finops-approver-1", scopes=(Contract.APPROVE_SCOPE,))
+
+    def _claim(account: SeededAccount) -> dict[str, Any]:
+        arguments = harness.claim_args(
+            account.account_id, account.incident_ids[0], _trace("audit-down")
+        )
+        return sec.call_tool(client, agent, arguments)[1]
+
+    with _client(create_app(_config(pg_env, harness))) as client:
+        approval_id = str(sec.result_of(_claim(large))["_meta"]["approval_id"])
+        head_before = pg_env.chain_head()
+        pg_env.execute("REVOKE INSERT ON execution_audit_log FROM ast_guard_app")
+        try:
+            assert sec.decide(client, approver, approval_id, approved=True) == 503
+            for account in (small, suspended, large):
+                failed = sec.result_of(_claim(account))
+                assert failed["isError"] is True
+                assert "outcome" not in failed["structuredContent"]
+        finally:
+            pg_env.execute("GRANT INSERT ON execution_audit_log TO ast_guard_app")
+
+        assert pg_env.approval_rows(large.account_id) == [
+            (approval_id, "pending", Decimal("1000.00"), None)
+        ]
+        assert pg_env.ledger_rows(small.account_id) == []
+        assert pg_env.chain_head() == head_before
+
+        assert sec.decide(client, approver, approval_id, approved=True) == 200
+        assert sec.was_executed(_claim(small))
+    assert pg_env.chain_head()[0] == head_before[0] + 2
+    assert pg_env.verify_audit() == 0
+
+
+def test_a_hung_transaction_cannot_block_decisions_for_long(
+    pg_env: PostgresEnv,
+    harness: Any,
+) -> None:
+    account = _seed_account(pg_env, harness, invoice_usd="2000.00", incidents=1)
+    agent = harness.mint(subject="agent-1")
+
+    def _claim() -> dict[str, Any]:
+        arguments = harness.claim_args(
+            account.account_id, account.incident_ids[0], _trace("chain-lock")
+        )
+        return sec.call_tool(client, agent, arguments)[1]
+
+    with _client(create_app(_config(pg_env, harness))) as client:
+        with psycopg.connect(pg_env.app_dsn) as hung:
+            for setting, limit in (
+                ("lock_timeout", "5s"),
+                ("statement_timeout", "10s"),
+                ("idle_in_transaction_session_timeout", "10s"),
+            ):
+                assert hung.execute(f"SHOW {setting}").fetchone() == (limit,)
+            hung.execute(PostgresCreditLedger.LOCK_AUDIT_CHAIN_SQL)
+
+            started = time.monotonic()
+            blocked = sec.result_of(_claim())
+            assert time.monotonic() - started < WAIT_SECONDS
+            assert blocked["isError"] is True
+            assert pg_env.ledger_rows(account.account_id) == []
+            hung.rollback()
+
+        assert sec.was_executed(_claim())
+    assert pg_env.verify_audit() == 0

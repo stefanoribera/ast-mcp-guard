@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime
 from decimal import Decimal
 from typing import ClassVar, Protocol
@@ -50,14 +50,23 @@ class StaleSettledTotalError(Exception):
         )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class AuditLogEntry:
-    """Validated audit payload persisted atomically alongside a ledger settlement."""
+    """One decision to record: its claim, its caller, and what was decided.
 
+    Only approver decisions (outcome approved or declined) may have no gross_credit_usd.
+    """
+
+    trace_id: str
+    tenant_id: str
+    principal_subject: str
+    account_id: str
+    incident_id: str
+    billing_period: str
     scope_id: str
     decision_code: str
     outcome: str
-    gross_credit_usd: Decimal
+    gross_credit_usd: Decimal | None
     net_credit_usd: Decimal
     evaluation_context: Mapping[str, object]
     decision_payload: Mapping[str, object]
@@ -67,41 +76,47 @@ class AuditLogEntry:
     approver_id: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class RecordedAuditRow:
-    """Persisted immutable execution_audit_log record."""
-
-    audit_id: str
-    trace_id: str
-    scope_id: str
-    matched_rule_id: str | None
-    decision_code: str
-    outcome: str
-    gross_credit_usd: Decimal
-    net_credit_usd: Decimal
-    requires_human_approval: bool
-    approval_verified: bool
-    approver_id: str | None
-    evaluation_context_json: str
-    decision_payload_json: str
-    evaluated_at: datetime
-
-
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class NormalizedAuditData:
     """Validated and serialized audit fields ready for transactional persistence."""
 
+    trace_id: str
+    tenant_id: str
+    principal_subject: str
+    account_id: str
+    incident_id: str
+    billing_period: str
     scope_id: str
     matched_rule_id: str | None
     decision_code: str
     outcome: str
-    gross_credit_usd: Decimal
+    gross_credit_usd: Decimal | None
     net_credit_usd: Decimal
     requires_human_approval: bool
     approval_verified: bool
     approver_id: str | None
     evaluation_context_json: str
     decision_payload_json: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RecordedAuditRow(NormalizedAuditData):
+    """Persisted immutable execution_audit_log record, without its hash-chain columns."""
+
+    audit_id: str
+    evaluated_at: datetime
+
+    @classmethod
+    def from_normalized(
+        cls,
+        data: NormalizedAuditData,
+        *,
+        audit_id: str,
+        evaluated_at: datetime,
+    ) -> RecordedAuditRow:
+        """Add the identifier and timestamp assigned when the row is written."""
+        values = {field.name: getattr(data, field.name) for field in fields(NormalizedAuditData)}
+        return cls(audit_id=audit_id, evaluated_at=evaluated_at, **values)
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +154,7 @@ class CreditLedger(Protocol):
         net_credit_usd: Decimal,
         expected_settled_total_usd: Decimal,
         trace_id: str,
+        tenant_id: str,
         principal_subject: str,
         approval_id: str | None = None,
         audit_entry: AuditLogEntry | None = None,
@@ -151,6 +167,10 @@ class CreditLedger(Protocol):
         """
         ...
 
+    def record_audit(self, audit_entry: AuditLogEntry) -> None:
+        """Persist the audit row of a decision that settles nothing, or raise."""
+        ...
+
 
 class LedgerValidator:
     """Fail-closed validation and float-free JSON serialization for CreditLedger."""
@@ -158,8 +178,9 @@ class LedgerValidator:
     ZERO_USD: ClassVar[Decimal] = Decimal("0.00")
     MAX_NUMERIC_12_2_USD: ClassVar[Decimal] = Decimal("9999999999.99")
     VALID_OUTCOMES: ClassVar[frozenset[str]] = frozenset(
-        {"allow", "deny", "approval_required", "no_sla_breach"}
+        {"allow", "deny", "approval_required", "no_sla_breach", "approved", "declined"}
     )
+    OUTCOMES_WITHOUT_GROSS: ClassVar[frozenset[str]] = frozenset({"approved", "declined"})
 
     @staticmethod
     def require_non_empty_str(value: object, field_name: str) -> str:
@@ -193,7 +214,8 @@ class LedgerValidator:
                 f"Ledger USD field '{field_name}' out of NUMERIC(12, 2) range",
                 {"field": field_name, "value": str(quantized)},
             )
-        return quantized
+        # Only -0.00 is changed here. PostgreSQL has no negative zero, and audit rows are hashed.
+        return quantized.copy_abs()
 
     @classmethod
     def validate_settlement_amount(cls, value: object, field_name: str) -> Decimal:
@@ -266,11 +288,12 @@ class LedgerValidator:
             ) from exc
 
     @classmethod
-    def normalize_audit_entry(
+    def normalize_settlement_audit(
         cls,
         audit_entry: AuditLogEntry | None,
         *,
         default_scope_id: str,
+        tenant_id: str,
         account_id: str,
         incident_id: str,
         billing_period: str,
@@ -279,103 +302,144 @@ class LedgerValidator:
         principal_subject: str,
         approval_id: str | None,
     ) -> NormalizedAuditData:
-        """Validate or synthesize a complete NormalizedAuditData for settlement persistence."""
-        scope_default = cls.require_non_empty_str(default_scope_id, "default_scope_id")
+        """Validate the audit entry of a settlement, or synthesize one if there is none.
+
+        An entry that does not describe exactly this settlement is rejected.
+        """
         if audit_entry is None:
-            resolved_entry = AuditLogEntry(
-                scope_id=scope_default,
-                matched_rule_id=None,
-                decision_code="ledger_settlement",
-                outcome="allow",
-                gross_credit_usd=quantized_net_usd,
-                net_credit_usd=quantized_net_usd,
-                requires_human_approval=approval_id is not None,
-                approval_verified=approval_id is not None,
-                approver_id=None,
-                evaluation_context={
-                    "account_id": account_id,
-                    "incident_id": incident_id,
-                    "billing_period": billing_period,
-                    "principal_subject": principal_subject,
-                },
-                decision_payload={
-                    "trace_id": trace_id,
-                    "outcome": "allow",
-                    "executed": True,
-                    "net_credit_usd": str(quantized_net_usd),
-                    "decision_code": "ledger_settlement",
+            return cls.normalize_audit_entry(
+                AuditLogEntry(
+                    trace_id=trace_id,
+                    tenant_id=tenant_id,
+                    principal_subject=principal_subject,
+                    account_id=account_id,
+                    incident_id=incident_id,
+                    billing_period=billing_period,
+                    scope_id=cls.require_non_empty_str(default_scope_id, "default_scope_id"),
+                    matched_rule_id=None,
+                    decision_code="ledger_settlement",
+                    outcome="allow",
+                    gross_credit_usd=quantized_net_usd,
+                    net_credit_usd=quantized_net_usd,
+                    requires_human_approval=approval_id is not None,
+                    approval_verified=approval_id is not None,
+                    approver_id=None,
+                    evaluation_context={
+                        "account_id": account_id,
+                        "incident_id": incident_id,
+                        "billing_period": billing_period,
+                        "principal_subject": principal_subject,
+                    },
+                    decision_payload={
+                        "trace_id": trace_id,
+                        "outcome": "allow",
+                        "executed": True,
+                        "net_credit_usd": str(quantized_net_usd),
+                        "decision_code": "ledger_settlement",
+                    },
+                )
+            )
+
+        normalized = cls.normalize_audit_entry(audit_entry)
+        if normalized.net_credit_usd != quantized_net_usd:
+            raise CreditLedgerError(
+                EngineErrorCode.LEDGER_VALIDATION_ERROR,
+                "audit_entry.net_credit_usd must equal settled net_credit_usd",
+                {
+                    "audit_net_usd": str(normalized.net_credit_usd),
+                    "settled_net_usd": str(quantized_net_usd),
                 },
             )
-        else:
-            if not isinstance(audit_entry, AuditLogEntry):
+        settled: dict[str, str] = {
+            "trace_id": trace_id,
+            "tenant_id": tenant_id,
+            "principal_subject": principal_subject,
+            "account_id": account_id,
+            "incident_id": incident_id,
+            "billing_period": billing_period,
+            "outcome": "allow",
+        }
+        for field_name, value in settled.items():
+            if getattr(normalized, field_name) != value:
                 raise CreditLedgerError(
                     EngineErrorCode.LEDGER_VALIDATION_ERROR,
-                    "audit_entry must be an AuditLogEntry instance or None",
+                    f"audit_entry.{field_name} does not match the settlement",
+                    {"field": field_name},
                 )
-            resolved_entry = audit_entry
+        return normalized
 
-        scope_id = cls.require_non_empty_str(resolved_entry.scope_id, "audit_entry.scope_id")
-        matched_rule_id = cls.validate_optional_str(
-            resolved_entry.matched_rule_id,
-            "audit_entry.matched_rule_id",
-        )
-        decision_code = cls.require_non_empty_str(
-            resolved_entry.decision_code,
-            "audit_entry.decision_code",
-        )
-        outcome = cls.require_non_empty_str(resolved_entry.outcome, "audit_entry.outcome")
+    @classmethod
+    def normalize_audit_entry(cls, audit_entry: AuditLogEntry) -> NormalizedAuditData:
+        """Validate and serialize one audit entry for persistence."""
+        if not isinstance(audit_entry, AuditLogEntry):
+            raise CreditLedgerError(
+                EngineErrorCode.LEDGER_VALIDATION_ERROR,
+                "audit_entry must be an AuditLogEntry instance",
+            )
+        outcome = cls.require_non_empty_str(audit_entry.outcome, "audit_entry.outcome")
         if outcome not in cls.VALID_OUTCOMES:
             raise CreditLedgerError(
                 EngineErrorCode.LEDGER_VALIDATION_ERROR,
                 f"Invalid audit outcome: {outcome!r}",
                 {"outcome": outcome},
             )
-        if not isinstance(resolved_entry.requires_human_approval, bool):
-            raise CreditLedgerError(
-                EngineErrorCode.LEDGER_VALIDATION_ERROR,
-                "audit_entry.requires_human_approval must be a boolean",
+        for flag_name in ("requires_human_approval", "approval_verified"):
+            if not isinstance(getattr(audit_entry, flag_name), bool):
+                raise CreditLedgerError(
+                    EngineErrorCode.LEDGER_VALIDATION_ERROR,
+                    f"audit_entry.{flag_name} must be a boolean",
+                )
+        gross_usd = (
+            None
+            if audit_entry.gross_credit_usd is None and outcome in cls.OUTCOMES_WITHOUT_GROSS
+            else cls.validate_usd_amount(
+                audit_entry.gross_credit_usd,
+                "audit_entry.gross_credit_usd",
             )
-        if not isinstance(resolved_entry.approval_verified, bool):
-            raise CreditLedgerError(
-                EngineErrorCode.LEDGER_VALIDATION_ERROR,
-                "audit_entry.approval_verified must be a boolean",
-            )
-        gross_usd = cls.validate_usd_amount(
-            resolved_entry.gross_credit_usd,
-            "audit_entry.gross_credit_usd",
-        )
-        net_usd = cls.validate_usd_amount(
-            resolved_entry.net_credit_usd,
-            "audit_entry.net_credit_usd",
-        )
-        if net_usd != quantized_net_usd:
-            raise CreditLedgerError(
-                EngineErrorCode.LEDGER_VALIDATION_ERROR,
-                "audit_entry.net_credit_usd must equal settled net_credit_usd",
-                {"audit_net_usd": str(net_usd), "settled_net_usd": str(quantized_net_usd)},
-            )
-        approver_id = cls.validate_optional_str(
-            resolved_entry.approver_id,
-            "audit_entry.approver_id",
-        )
-        evaluation_context_json = cls.serialize_json_object(
-            resolved_entry.evaluation_context,
-            "audit_entry.evaluation_context",
-        )
-        decision_payload_json = cls.serialize_json_object(
-            resolved_entry.decision_payload,
-            "audit_entry.decision_payload",
         )
         return NormalizedAuditData(
-            scope_id=scope_id,
-            matched_rule_id=matched_rule_id,
-            decision_code=decision_code,
+            trace_id=cls.require_non_empty_str(audit_entry.trace_id, "audit_entry.trace_id"),
+            tenant_id=cls.require_non_empty_str(audit_entry.tenant_id, "audit_entry.tenant_id"),
+            principal_subject=cls.require_non_empty_str(
+                audit_entry.principal_subject,
+                "audit_entry.principal_subject",
+            ),
+            account_id=cls.require_non_empty_str(audit_entry.account_id, "audit_entry.account_id"),
+            incident_id=cls.require_non_empty_str(
+                audit_entry.incident_id,
+                "audit_entry.incident_id",
+            ),
+            billing_period=cls.require_non_empty_str(
+                audit_entry.billing_period,
+                "audit_entry.billing_period",
+            ),
+            scope_id=cls.require_non_empty_str(audit_entry.scope_id, "audit_entry.scope_id"),
+            matched_rule_id=cls.validate_optional_str(
+                audit_entry.matched_rule_id,
+                "audit_entry.matched_rule_id",
+            ),
+            decision_code=cls.require_non_empty_str(
+                audit_entry.decision_code,
+                "audit_entry.decision_code",
+            ),
             outcome=outcome,
             gross_credit_usd=gross_usd,
-            net_credit_usd=net_usd,
-            requires_human_approval=resolved_entry.requires_human_approval,
-            approval_verified=resolved_entry.approval_verified,
-            approver_id=approver_id,
-            evaluation_context_json=evaluation_context_json,
-            decision_payload_json=decision_payload_json,
+            net_credit_usd=cls.validate_usd_amount(
+                audit_entry.net_credit_usd,
+                "audit_entry.net_credit_usd",
+            ),
+            requires_human_approval=audit_entry.requires_human_approval,
+            approval_verified=audit_entry.approval_verified,
+            approver_id=cls.validate_optional_str(
+                audit_entry.approver_id,
+                "audit_entry.approver_id",
+            ),
+            evaluation_context_json=cls.serialize_json_object(
+                audit_entry.evaluation_context,
+                "audit_entry.evaluation_context",
+            ),
+            decision_payload_json=cls.serialize_json_object(
+                audit_entry.decision_payload,
+                "audit_entry.decision_payload",
+            ),
         )

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the image, start the Compose stack with generated secrets, and check three claims
 # against PostgreSQL: one allowed, its duplicate refused, one approved by a second person.
+# Then verify the hash chain of the audit log.
 # The stack, its volume, and the built image are removed on exit.
 #
 # Usage:  bash scripts/compose_smoke.sh [-p PROJECT]     (default project: amg-smoke)
@@ -119,5 +120,13 @@ rows=$(stack exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At -c 
             FROM sla_credit_ledger)
         || ' ' || (SELECT count(*) FROM execution_audit_log)
         || ' ' || (SELECT string_agg(status, ',') FROM approvals)")
-expect "ledger amounts, audit rows, approvals in PostgreSQL" "400.00,1000.00 2 consumed" "$rows"
+# One audit row each: allowed, duplicate, paused, approver's decision, settled after approval.
+expect "ledger amounts, audit rows, approvals in PostgreSQL" "400.00,1000.00 5 consumed" "$rows"
+
+# The server's own role may not read the audit log, so the verifier connects as the owner. A bare
+# name after -e passes the value from this environment and keeps it out of the argument list.
+export AST_MCP_GUARD_AUDIT_DSN="postgresql://$POSTGRES_USER:$POSTGRES_PASSWORD@postgres:5432/$POSTGRES_DB"
+verdict=$(stack exec -T -e AST_MCP_GUARD_AUDIT_DSN ast-mcp-guard \
+    python -m ast_mcp_guard.ledger.verify_audit 2>&1 || true)
+expect "audit log" "Audit chain is intact: rows=5" "${verdict% head=*}"
 echo "Compose smoke test passed."

@@ -19,6 +19,8 @@ from ast_mcp_guard.approvals import (
     ApprovalStatus,
     ApprovalValidator,
 )
+from ast_mcp_guard.engine.errors import GuardEngineError
+from ast_mcp_guard.ledger import CreditLedger
 from ast_mcp_guard.mcp.auth import AuthenticatedPrincipal
 
 
@@ -33,13 +35,15 @@ class ApprovalRoutes:
         approver_scope: str,
         token_verifier: TokenVerifier,
         approval_repository: ApprovalRepository,
+        credit_ledger: CreditLedger,
         transport_security: TransportSecuritySettings,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
-        """Bind the routes to the token verifier, repository, and transport allowlists."""
+        """Bind the routes to the token verifier, stores, and transport allowlists."""
         self._approver_scope = approver_scope
         self._token_verifier = token_verifier
         self._approval_repository = approval_repository
+        self._credit_ledger = credit_ledger
         self._transport_security = TransportSecurityMiddleware(transport_security)
         self._now_fn: Callable[[], datetime] = (
             now_fn if now_fn is not None else lambda: datetime.now(UTC)
@@ -67,7 +71,7 @@ class ApprovalRoutes:
         return JSONResponse(status_code=200, content=self._render_record(record), headers=headers)
 
     async def decide_approval(self, approval_id: str, request: Request) -> Response:
-        """Record the approver's decision on one pending approval."""
+        """Record the approver's decision on one pending approval, together with its audit row."""
         approver = await self._admit_approver(request)
         if isinstance(approver, Response):
             return approver
@@ -100,6 +104,7 @@ class ApprovalRoutes:
         try:
             updated = self._approval_repository.decide(
                 record.approval_id,
+                ledger=self._credit_ledger,
                 approver_subject=approver.subject,
                 approved=decision_req.approved,
                 reason=decision_req.reason,
@@ -108,6 +113,11 @@ class ApprovalRoutes:
             return JSONResponse(
                 status_code=409,
                 content={"detail": "Approval is no longer pending"},
+            )
+        except GuardEngineError:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Approval decision could not be recorded"},
             )
 
         return JSONResponse(

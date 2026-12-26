@@ -43,11 +43,16 @@ class ApprovalRepository(Protocol):
         self,
         approval_id: str,
         *,
+        ledger: CreditLedger,
         approver_subject: str,
         approved: bool,
         reason: str | None = None,
     ) -> ApprovalRecord:
-        """Transition a non-expired pending approval to approved or declined."""
+        """Transition a non-expired pending approval to approved or declined.
+
+        The decision and its audit row, written through ledger, are stored in one unit of work:
+        if the audit row cannot be written, the approval stays pending and the error is raised.
+        """
         ...
 
     def consume(self, approval_id: str) -> ApprovalRecord:
@@ -65,6 +70,7 @@ class ApprovalRepository(Protocol):
         net_credit_usd: Decimal,
         expected_settled_total_usd: Decimal,
         trace_id: str,
+        tenant_id: str,
         principal_subject: str,
         audit_entry: AuditLogEntry | None = None,
     ) -> tuple[ApprovalRecord, SettlementResult]:

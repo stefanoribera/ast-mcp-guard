@@ -1,6 +1,6 @@
 {
   "policy_id": "finops_sla_v1",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "domain": "enterprise_cloud_finops_sla",
   "currency": "USD",
   "max_ast_depth": 16,
@@ -25,12 +25,12 @@
       "reason": "Incident record must be verified before issuing an SLA credit."
     },
     {
-      "rule_id": "deny_excluded_outage_cause",
+      "rule_id": "deny_non_eligible_outage_cause",
       "priority": 20,
-      "description": "Deny SLA credit claims caused by excluded outage categories.",
+      "description": "Deny SLA credit claims whose outage cause is not on the eligible list.",
       "condition": {
         "type": "compare",
-        "op": "in",
+        "op": "not_in",
         "left": {
           "type": "var",
           "path": "outage_cause"
@@ -40,24 +40,20 @@
           "items": [
             {
               "type": "literal",
-              "value": "customer_misconfiguration"
+              "value": "provider_infrastructure_failure"
             },
             {
               "type": "literal",
-              "value": "scheduled_maintenance"
+              "value": "provider_network_failure"
             },
             {
               "type": "literal",
-              "value": "force_majeure"
-            },
-            {
-              "type": "literal",
-              "value": "beta_preview_service"
+              "value": "provider_control_plane_failure"
             }
           ]
         }
       },
-      "reason": "Outage cause is excluded from SLA credit eligibility."
+      "reason": "Outage cause is not eligible for SLA credits."
     },
     {
       "rule_id": "deny_inactive_account",

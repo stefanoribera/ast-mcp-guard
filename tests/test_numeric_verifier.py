@@ -344,7 +344,7 @@ def test_policy_store_end_to_end_finops_sla_v1() -> None:
         "finops_sla_v1",
         {
             "incident_verified": True,
-            "outage_cause": "provider_region_outage",
+            "outage_cause": "provider_network_failure",
             "account_status": "active",
             "claim_age_days": 5,
             "service_tier": "enterprise_critical",
@@ -362,7 +362,7 @@ def test_policy_store_end_to_end_finops_sla_v1() -> None:
         "finops_sla_v1",
         {
             "incident_verified": True,
-            "outage_cause": "provider_region_outage",
+            "outage_cause": "provider_network_failure",
             "account_status": "active",
             "claim_age_days": 5,
             "service_tier": "enterprise_critical",
@@ -381,7 +381,7 @@ def test_policy_store_end_to_end_finops_sla_v1() -> None:
         "finops_sla_v1",
         {
             "incident_verified": True,
-            "outage_cause": "provider_region_outage",
+            "outage_cause": "provider_network_failure",
             "account_status": "active",
             "claim_age_days": 2,
             "service_tier": "enterprise_standard",
@@ -397,7 +397,7 @@ def test_policy_store_end_to_end_finops_sla_v1() -> None:
         "finops_sla_v1",
         {
             "incident_verified": True,
-            "outage_cause": "provider_region_outage",
+            "outage_cause": "provider_network_failure",
             "account_status": "active",
             "claim_age_days": 2,
             "service_tier": "legacy_unsupported",
@@ -413,7 +413,7 @@ def test_policy_store_end_to_end_finops_sla_v1() -> None:
             "finops_sla_v1",
             {
                 "incident_verified": True,
-                "outage_cause": "provider_region_outage",
+                "outage_cause": "provider_network_failure",
                 "account_status": "active",
                 "claim_age_days": 5,
                 "service_tier": "business",
@@ -436,7 +436,7 @@ def test_policy_store_denies_zero_net_credit_with_computed_numeric_fields() -> N
     # enterprise_critical, 99.95 % uptime: 10 % of the invoice, capped at 30 % per month.
     base_context: dict[str, object] = {
         "incident_verified": True,
-        "outage_cause": "provider_region_outage",
+        "outage_cause": "provider_network_failure",
         "account_status": "active",
         "claim_age_days": 5,
         "service_tier": "enterprise_critical",

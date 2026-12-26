@@ -35,7 +35,7 @@ LLM agent (untrusted)
                             and settles in one step
 ```
 
-The policy is data: [`policies/finops_sla_v1.json`](policies/finops_sla_v1.json) holds typed expression trees that [`ast_interpreter.py`](src/ast_mcp_guard/engine/ast_interpreter.py) walks with a depth limit of 16. The reasons for the trust boundary are in [ADR 0001](docs/adr/0001-trust-boundary-and-out-of-band-approval.md).
+The policy is data: [`policies/finops_sla_v1.json`](policies/finops_sla_v1.json) holds typed expression trees that [`ast_interpreter.py`](src/ast_mcp_guard/engine/ast_interpreter.py) walks with a depth limit of 16. Every decision, including the approver's, is written to an audit log before it is returned. The reasons for the trust boundary are in [ADR 0001](docs/adr/0001-trust-boundary-and-out-of-band-approval.md), those for the audit log in [ADR 0002](docs/adr/0002-tamper-evident-audit-log.md).
 
 ## Quickstart without a database
 
@@ -126,11 +126,19 @@ set -a; . ./.env; set +a
 
 claim compose-1 acct_DEMO00001 inc_DEMO00001 | jq -c "$SUMMARY"
 # {"outcome":"allow","executed":true,"net_credit_usd":"400.00","matched_rule_id":null}
+```
+
+On PostgreSQL the audit log is a keyed hash chain. This checks it, connecting as the database owner because the server's own role may not read the log:
+
+```bash
+export AST_MCP_GUARD_AUDIT_DSN="postgresql://$POSTGRES_USER:$POSTGRES_PASSWORD@postgres:5432/$POSTGRES_DB"
+docker compose exec -e AST_MCP_GUARD_AUDIT_DSN ast-mcp-guard python -m ast_mcp_guard.ledger.verify_audit
+# Audit chain is intact: rows=1 head=1:<64 hex digits>
 
 docker compose down --volumes
 ```
 
-Passwords and demo dates are fixed when the volume is created, so run `docker compose down --volumes` before you generate a new `.env`. [`scripts/compose_smoke.sh`](scripts/compose_smoke.sh) runs all three claims against a separate, disposable stack. For your own identity provider, start from [`.env.example`](.env.example).
+Passwords and demo dates are fixed when the volume is created, so run `docker compose down --volumes` before you generate a new `.env`. [`scripts/compose_smoke.sh`](scripts/compose_smoke.sh) runs all three claims and the verifier against a separate, disposable stack. For your own identity provider, start from [`.env.example`](.env.example).
 
 ## Guarantees and where they are tested
 
@@ -140,9 +148,12 @@ Passwords and demo dates are fixed when the volume is created, so run `docker co
 | The agent cannot approve its own claim, and an approval executes once | [`test_c1_approval_workflow.py`](tests/security/test_c1_approval_workflow.py) |
 | A claim (account, incident, billing period) settles at most once | [`test_c2_replay_idempotency.py`](tests/security/test_c2_replay_idempotency.py) |
 | Both of the above, and the monthly cap, hold when two server instances race on PostgreSQL | [`test_postgres_backends.py`](tests/integration/test_postgres_backends.py) |
-| The server's database role cannot update or delete ledger and audit rows | [`test_postgres_backends.py`](tests/integration/test_postgres_backends.py) |
+| Every decision writes one audit row with its claim and caller; if that fails, no result is returned and no decision is stored | [`test_audit_log.py`](tests/test_audit_log.py) |
+| On PostgreSQL, the verifier detects audit rows that were changed, swapped, forged without the key, or deleted from the middle | [`test_postgres_backends.py`](tests/integration/test_postgres_backends.py) |
+| The server's database role cannot update or delete ledger and audit rows, nor read the content of audit rows | [`test_postgres_backends.py`](tests/integration/test_postgres_backends.py) |
 | Missing, forged, expired, unsigned, and misaddressed tokens are rejected | [`test_c4_authentication.py`](tests/security/test_c4_authentication.py) |
 | Policy evaluation has a depth limit and never compares booleans with numbers | [`test_ast_interpreter.py`](tests/test_ast_interpreter.py) |
+| An outage cause is eligible only if the policy lists it | [`test_ast_interpreter.py`](tests/test_ast_interpreter.py) |
 | Money is `Decimal`, rounded half up; floats and non-canonical number strings are rejected | [`test_numeric_verifier.py`](tests/test_numeric_verifier.py) |
 
 The [eval harness](src/ast_mcp_guard/evals/runner.py) adds 30 deterministic regression cases ([report](evals/REPORT.md)). Replay mode sends the same input five times, so its pass rates carry no statistical meaning. Live mode calls a model for every case but uses its output only in the three narrative cases.
@@ -171,17 +182,19 @@ An internal, AI-assisted review found four critical flaws in an early version, a
 
 Identifiers in brackets refer to the audit.
 
-- **Outage causes are a denylist** (`H1`). The policy names the excluded causes, so a cause added to the data model is eligible until someone excludes it.
-- **The audit log records settlements only** (`H2`). Denials, pauses, and declines leave no audit row, and rows are not hash-chained.
+- **Refused requests are not in the audit log.** Invalid arguments, unknown facts, a wrong claimed amount, an exhausted step budget, and an invalid or used approval state return an error and leave no row.
+- **Deleting the newest audit rows is only noticed with a recorded head.** Store the `SEQ:HEX` that the verifier prints outside the database, and pass it to the next run with `--expect-head`.
+- **Whoever holds both the audit key and owner rights on the database can rewrite history.** The chain only protects the audit log; settlements, approvals, and facts are not chained.
+- **Audit writes are serialised** across all instances that share a database, because each row links to the one before it.
 - **Summaries written by the model are not checked** (`M6`). The narrative check exists only in the eval harness, and known formats evade it.
 - **The step budget is per process.** Each replica counts separately, and a restart resets the counters. Settlement does not depend on it.
-- **Database calls are synchronous** inside async handlers and open a connection each, so one slow query blocks the process.
+- **Database calls are synchronous** inside async handlers and open a connection each, so one slow query blocks the process, for at most 10 seconds.
 - **Separation of duties relies on the identity provider.** It compares token subjects, so people and agents must have distinct ones.
 - **A declined claim stays declined** until its amount or the policy version changes. There is no way to reopen it.
 - **There are no schema migrations.** After a schema change, recreate the database.
 - **There is no approval web page.** The approval URL is a JSON API that needs a bearer token; a browser gets 401.
 - **The decision endpoint reveals foreign approvals.** It answers 403 for an id of another tenant and 404 for an unknown id. The view endpoint answers 404 for both.
-- **Without PostgreSQL, the ledger and approvals live in memory** and are lost on restart.
+- **Without PostgreSQL, the ledger, approvals, and audit log live in memory.** They are lost on restart, and the audit rows are not chained.
 
 ## Development
 

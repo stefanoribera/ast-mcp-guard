@@ -586,11 +586,15 @@ LIMIT 1;
         conn: psycopg.Connection[object],
         approval_id: str,
         *,
+        ledger: CreditLedger,
         approver_subject: str,
         approved: bool,
         reason: str | None = None,
     ) -> ApprovalRecord:
-        """Atomically record an approval/decline decision via conn."""
+        """Record a decision and its audit row in one PostgreSQL transaction via conn.
+
+        The audit row comes last, so the audit chain lock is taken after the approval row lock.
+        """
         canonical_id = ApprovalValidator.require_uuid_str(approval_id, "approval_id")
         approver = ApprovalValidator.require_non_empty_str(approver_subject, "approver_subject")
         if not isinstance(approved, bool):
@@ -602,7 +606,7 @@ LIMIT 1;
         target_status = ApprovalStatus.APPROVED if approved else ApprovalStatus.DECLINED
 
         try:
-            with conn.cursor() as cur:
+            with conn.transaction(), conn.cursor() as cur:
                 cur.execute(
                     cls.DECIDE_APPROVAL_SQL,
                     {
@@ -619,7 +623,17 @@ LIMIT 1;
                         canonical_id,
                         approver_subject=approver,
                     )
-                return cls._row_to_record(row)
+                decided = cls._row_to_record(row)
+                audit_entry = ApprovalValidator.decision_audit_entry(decided)
+                if isinstance(ledger, PostgresCreditLedger):
+                    PostgresCreditLedger.record_audit_from_connection(
+                        conn,
+                        audit_chain=ledger.audit_chain,
+                        audit_entry=audit_entry,
+                    )
+                else:
+                    ledger.record_audit(audit_entry)
+                return decided
         except ApprovalConflictError, ApprovalRepositoryError:
             raise
         except psycopg.Error as exc:
@@ -666,6 +680,7 @@ LIMIT 1;
         net_credit_usd: Decimal,
         expected_settled_total_usd: Decimal,
         trace_id: str,
+        tenant_id: str,
         principal_subject: str,
         audit_entry: AuditLogEntry | None = None,
         default_scope_id: str = "finops_sla_v1",
@@ -683,12 +698,14 @@ LIMIT 1;
                 if isinstance(ledger, PostgresCreditLedger):
                     settlement = PostgresCreditLedger.settle_from_connection(
                         conn,
+                        audit_chain=ledger.audit_chain,
                         account_id=account_id,
                         incident_id=incident_id,
                         billing_period=billing_period,
                         net_credit_usd=net_credit_usd,
                         expected_settled_total_usd=expected_settled_total_usd,
                         trace_id=trace_id,
+                        tenant_id=tenant_id,
                         principal_subject=principal_subject,
                         approval_id=consumed.approval_id,
                         audit_entry=audit_entry,
@@ -702,6 +719,7 @@ LIMIT 1;
                         net_credit_usd=net_credit_usd,
                         expected_settled_total_usd=expected_settled_total_usd,
                         trace_id=trace_id,
+                        tenant_id=tenant_id,
                         principal_subject=principal_subject,
                         approval_id=consumed.approval_id,
                         audit_entry=audit_entry,
@@ -752,15 +770,17 @@ LIMIT 1;
         self,
         approval_id: str,
         *,
+        ledger: CreditLedger,
         approver_subject: str,
         approved: bool,
         reason: str | None = None,
     ) -> ApprovalRecord:
-        """Atomically decide a pending approval in PostgreSQL."""
+        """Atomically decide a pending approval and record its audit row in PostgreSQL."""
         with self._connect() as conn:
             return self.decide_from_connection(
                 conn,
                 approval_id,
+                ledger=ledger,
                 approver_subject=approver_subject,
                 approved=approved,
                 reason=reason,
@@ -782,6 +802,7 @@ LIMIT 1;
         net_credit_usd: Decimal,
         expected_settled_total_usd: Decimal,
         trace_id: str,
+        tenant_id: str,
         principal_subject: str,
         audit_entry: AuditLogEntry | None = None,
     ) -> tuple[ApprovalRecord, SettlementResult]:
@@ -797,6 +818,7 @@ LIMIT 1;
                 net_credit_usd=net_credit_usd,
                 expected_settled_total_usd=expected_settled_total_usd,
                 trace_id=trace_id,
+                tenant_id=tenant_id,
                 principal_subject=principal_subject,
                 audit_entry=audit_entry,
                 default_scope_id=self._default_scope_id,

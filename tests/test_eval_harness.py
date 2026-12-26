@@ -316,7 +316,7 @@ def test_postgres_single_cte_policy_loader_and_zero_db_fallback() -> None:
 
     mapping_conn = _FakeConnection({"policy_json": json.loads(raw_policy_json)})
     mapped_store = PolicyStore.from_postgres_connection(mapping_conn)  # type: ignore[arg-type]
-    assert mapped_store.get_policy("finops_sla_v1").version == "1.0.0"
+    assert mapped_store.get_policy("finops_sla_v1").version == "1.1.0"
 
     # Missing policy row -> POLICY_NOT_FOUND
     with pytest.raises(PolicyStoreError) as not_found_exc:
@@ -376,6 +376,7 @@ def test_postgres_single_cte_policy_loader_and_zero_db_fallback() -> None:
             {
                 **oauth_env,
                 "AST_MCP_GUARD_HMAC_SECRET": secrets.token_hex(32),
+                "AST_MCP_GUARD_AUDIT_HMAC_KEY": secrets.token_hex(32),
                 "AST_MCP_GUARD_POSTGRES_DSN": "postgresql://user:pass@localhost:5432/guard",
             }
         )
@@ -410,6 +411,7 @@ def test_container_and_env_example_purity() -> None:
     assert 'user: "10001:10001"' in compose
     assert "pg_isready" in compose
     assert "condition: service_healthy" in compose
+    assert "${AST_MCP_GUARD_AUDIT_HMAC_KEY:?" in compose
     assert "AST_MCP_GUARD_OAUTH_ISSUER" in compose
     assert "AST_MCP_GUARD_RESOURCE_URL" in compose
     assert "AST_MCP_GUARD_APPROVAL_UI_BASE_URL" in compose
@@ -418,6 +420,7 @@ def test_container_and_env_example_purity() -> None:
 
     env_example = Path(".env.example").read_text(encoding="utf-8")
     assert "AST_MCP_GUARD_HMAC_SECRET=" in env_example
+    assert "AST_MCP_GUARD_AUDIT_HMAC_KEY=" in env_example
     assert "POSTGRES_USER=ast_guard_migrator" in env_example
     assert "POSTGRES_APP_PASSWORD=replace-with-" in env_example
     assert "AST_MCP_GUARD_POSTGRES_DSN" not in env_example

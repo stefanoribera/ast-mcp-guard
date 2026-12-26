@@ -8,7 +8,8 @@ It reads fixtures/finops_facts_v1.json, moves every incident to two days ago and
 period to that month, writes the result to .demo/, and prints shell `export` lines.
 
 With --dotenv it prints a complete .env file for compose.yml instead, including generated
-database passwords. The facts then come from the seed in db/02_facts_schema.sql.
+database passwords and an audit log key. The facts then come from the seed in
+db/02_facts_schema.sql.
 
 Each run creates a new Ed25519 key pair. The private key signs the two demo tokens and is
 discarded with the process; it is never printed or written to disk.
@@ -86,6 +87,7 @@ def build_environment(*, port: int, dotenv: bool, output_dir: Path) -> dict[str,
     if dotenv:
         env |= {
             "AST_MCP_GUARD_PORT": str(port),
+            "AST_MCP_GUARD_AUDIT_HMAC_KEY": secrets.token_hex(32),
             "POSTGRES_USER": "ast_guard_migrator",
             "POSTGRES_PASSWORD": secrets.token_hex(32),
             "POSTGRES_DB": "ast_mcp_guard",

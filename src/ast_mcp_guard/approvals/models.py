@@ -19,6 +19,7 @@ from ast_mcp_guard.engine.errors import (
     NumericVerificationError,
 )
 from ast_mcp_guard.engine.numeric_verifier import GroundedNumericVerifier
+from ast_mcp_guard.ledger.ports import AuditLogEntry
 
 
 class ApprovalStatus(StrEnum):
@@ -103,6 +104,7 @@ class ApprovalValidator:
     """Fail-closed validation and argument-digest helpers for ApprovalRepository."""
 
     SHA256_HEX_RE: ClassVar[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
+    DECISION_CODE: ClassVar[str] = "approver_decision"
     LIVE_STATUSES: ClassVar[frozenset[ApprovalStatus]] = frozenset(
         {ApprovalStatus.PENDING, ApprovalStatus.APPROVED}
     )
@@ -120,6 +122,45 @@ class ApprovalValidator:
             allow_nan=False,
         )
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def decision_audit_entry(cls, decided: ApprovalRecord) -> AuditLogEntry:
+        """Return the audit entry of the approver decision that decided has just received."""
+        approver = cls.require_non_empty_str(decided.approver_subject, "approver_subject")
+        decided_at = cls.require_utc_datetime(decided.decided_at, "decided_at")
+        return AuditLogEntry(
+            trace_id=f"approval:{decided.approval_id}",
+            tenant_id=decided.tenant_id,
+            principal_subject=approver,
+            account_id=decided.account_id,
+            incident_id=decided.incident_id,
+            billing_period=decided.billing_period,
+            scope_id=decided.policy_id,
+            decision_code=cls.DECISION_CODE,
+            outcome=str(decided.status),
+            gross_credit_usd=None,
+            net_credit_usd=decided.net_credit_usd,
+            requires_human_approval=True,
+            approval_verified=True,
+            approver_id=approver,
+            evaluation_context={
+                "requester_subject": decided.requester_subject,
+                "requester_client_id": decided.requester_client_id,
+                "tool_name": decided.tool_name,
+                "arguments_sha256": decided.arguments_sha256,
+                "created_at": decided.created_at.isoformat(),
+                "expires_at": decided.expires_at.isoformat(),
+            },
+            decision_payload={
+                "approval_id": decided.approval_id,
+                "outcome": str(decided.status),
+                "reason": decided.reason,
+                "policy_id": decided.policy_id,
+                "policy_version": decided.policy_version,
+                "net_credit_usd": str(decided.net_credit_usd),
+                "decided_at": decided_at.isoformat(),
+            },
+        )
 
     @staticmethod
     def is_same_claim_request(existing: ApprovalRecord, candidate: ApprovalRecord) -> bool:

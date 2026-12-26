@@ -702,6 +702,7 @@ class EvalRunner:
                     seed.billing_period,
                 ),
                 trace_id=f"seed-{case.case_id}",
+                tenant_id=self.EVAL_TENANT_ID,
                 principal_subject="eval-seed",
             )
         app = create_app(

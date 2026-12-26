@@ -30,7 +30,7 @@ from ast_mcp_guard.approvals import (
     InMemoryApprovalRepository,
     PostgresApprovalRepository,
 )
-from ast_mcp_guard.engine import ApprovalRepositoryError, EngineErrorCode
+from ast_mcp_guard.engine import ApprovalRepositoryError, CreditLedgerError, EngineErrorCode
 from ast_mcp_guard.facts import JsonFixtureFactsProvider
 from ast_mcp_guard.ledger import (
     AuditLogEntry,
@@ -228,18 +228,21 @@ def test_in_memory_approval_repo_lifecycle_concurrency_and_rollback() -> None:
     with pytest.raises(ApprovalConflictError):
         repo.create(record)
     with pytest.raises(ApprovalConflictError):
-        repo.decide(record.approval_id, approver_subject="agent-1", approved=True)
+        repo.decide(record.approval_id, ledger=ledger, approver_subject="agent-1", approved=True)
 
     # Approve once, reject second decision.
     approved = repo.decide(
         record.approval_id,
+        ledger=ledger,
         approver_subject="finops-approver-1",
         approved=True,
         reason="Verified SLA breach",
     )
     assert approved.status == ApprovalStatus.APPROVED
     with pytest.raises(ApprovalConflictError) as twice_exc:
-        repo.decide(record.approval_id, approver_subject="finops-approver-2", approved=False)
+        repo.decide(
+            record.approval_id, ledger=ledger, approver_subject="finops-approver-2", approved=False
+        )
     assert twice_exc.value.current_status == ApprovalStatus.APPROVED
 
     # Concurrent consume_and_settle: exactly 1 of 10 threads succeeds.
@@ -254,6 +257,7 @@ def test_in_memory_approval_repo_lifecycle_concurrency_and_rollback() -> None:
                 net_credit_usd=record.net_credit_usd,
                 expected_settled_total_usd=Decimal("0.00"),
                 trace_id="trace-race",
+                tenant_id="tenant-alpha",
                 principal_subject=record.requester_subject,
             )
             return "ok"
@@ -270,7 +274,9 @@ def test_in_memory_approval_repo_lifecycle_concurrency_and_rollback() -> None:
 
     # Rollback: if ledger.settle raises DuplicateSettlementError, approval remains APPROVED.
     rec_dup = repo.create(_sample_record(now_utc=now[0]))
-    repo.decide(rec_dup.approval_id, approver_subject="finops-approver-1", approved=True)
+    repo.decide(
+        rec_dup.approval_id, ledger=ledger, approver_subject="finops-approver-1", approved=True
+    )
     with pytest.raises(DuplicateSettlementError):
         repo.consume_and_settle(
             rec_dup.approval_id,
@@ -281,6 +287,7 @@ def test_in_memory_approval_repo_lifecycle_concurrency_and_rollback() -> None:
             net_credit_usd=Decimal("1000.00"),
             expected_settled_total_usd=Decimal("1000.00"),
             trace_id="trace-dup-rollback",
+            tenant_id="tenant-alpha",
             principal_subject="agent-1",
         )
     after_rollback = repo.get(rec_dup.approval_id)
@@ -298,7 +305,9 @@ def test_in_memory_approval_repo_lifecycle_concurrency_and_rollback() -> None:
     )
     now[0] = now[0] + timedelta(seconds=61)
     with pytest.raises(ApprovalConflictError) as exp_exc:
-        repo.decide(rec_exp.approval_id, approver_subject="finops-approver-1", approved=True)
+        repo.decide(
+            rec_exp.approval_id, ledger=ledger, approver_subject="finops-approver-1", approved=True
+        )
     assert exp_exc.value.current_status == ApprovalStatus.EXPIRED
 
 
@@ -306,6 +315,7 @@ def test_in_memory_open_claim_approval_idempotent_conflict_and_expiry_reopen() -
     """Verify one live approval per claim: idempotent return, conflict, expiry then reopen."""
     now = [datetime(2026, 12, 18, 12, 0, 0, tzinfo=UTC)]
     repo = InMemoryApprovalRepository(now_fn=lambda: now[0])
+    ledger = InMemoryCreditLedger(now_fn=lambda: now[0])
 
     first = repo.open_claim_approval(_sample_record(now_utc=now[0]))
     assert first.status == ApprovalStatus.PENDING
@@ -344,7 +354,9 @@ def test_in_memory_open_claim_approval_idempotent_conflict_and_expiry_reopen() -
     assert other_claim.approval_id != first.approval_id
 
     # An approved approval is still live: identical re-request returns it, others conflict.
-    approved = repo.decide(first.approval_id, approver_subject="finops-approver-1", approved=True)
+    approved = repo.decide(
+        first.approval_id, ledger=ledger, approver_subject="finops-approver-1", approved=True
+    )
     assert repo.open_claim_approval(_sample_record(now_utc=now[0])) == approved
     with pytest.raises(ApprovalConflictError) as approved_conflict_exc:
         repo.open_claim_approval(
@@ -365,7 +377,7 @@ def test_in_memory_open_claim_approval_idempotent_conflict_and_expiry_reopen() -
 
     # A decline is final for the same decision, whoever asks and whatever the arguments say.
     declined = repo.decide(
-        reopened.approval_id, approver_subject="finops-approver-1", approved=False
+        reopened.approval_id, ledger=ledger, approver_subject="finops-approver-1", approved=False
     )
     now[0] = now[0] + timedelta(days=30)
     for repeated in (
@@ -393,7 +405,9 @@ def test_in_memory_open_claim_approval_idempotent_conflict_and_expiry_reopen() -
         assert repo.open_claim_approval(changed) == changed, field_name
         assert repo.get(declined.approval_id) == declined
         # Declining the changed decision frees the claim for the next one.
-        repo.decide(changed.approval_id, approver_subject="finops-approver-1", approved=False)
+        repo.decide(
+            changed.approval_id, ledger=ledger, approver_subject="finops-approver-1", approved=False
+        )
 
     # Reusing a stored approval ID for another claim fails closed.
     with pytest.raises(ApprovalConflictError):
@@ -411,7 +425,9 @@ def test_in_memory_consume_and_settle_keeps_approval_approved_on_stale_total() -
     repo = InMemoryApprovalRepository(now_fn=lambda: now[0])
     ledger = InMemoryCreditLedger(now_fn=lambda: now[0])
     record = repo.open_claim_approval(_sample_record(now_utc=now[0]))
-    repo.decide(record.approval_id, approver_subject="finops-approver-1", approved=True)
+    repo.decide(
+        record.approval_id, ledger=ledger, approver_subject="finops-approver-1", approved=True
+    )
     ledger.settle(
         account_id=record.account_id,
         incident_id="inc_WORK0009",
@@ -419,6 +435,7 @@ def test_in_memory_consume_and_settle_keeps_approval_approved_on_stale_total() -
         net_credit_usd=Decimal("500.00"),
         expected_settled_total_usd=Decimal("0.00"),
         trace_id="trace-rival",
+        tenant_id="tenant-alpha",
         principal_subject="agent-rival",
     )
 
@@ -432,6 +449,7 @@ def test_in_memory_consume_and_settle_keeps_approval_approved_on_stale_total() -
             net_credit_usd=record.net_credit_usd,
             expected_settled_total_usd=Decimal("0.00"),
             trace_id="trace-stale-approval",
+            tenant_id="tenant-alpha",
             principal_subject=record.requester_subject,
         )
     after_stale = repo.get(record.approval_id)
@@ -449,6 +467,7 @@ def test_in_memory_consume_and_settle_keeps_approval_approved_on_stale_total() -
         net_credit_usd=record.net_credit_usd,
         expected_settled_total_usd=Decimal("500.00"),
         trace_id="trace-fresh-approval",
+        tenant_id="tenant-alpha",
         principal_subject=record.requester_subject,
     )
     assert consumed.status == ApprovalStatus.CONSUMED
@@ -582,6 +601,11 @@ def test_postgres_approval_repository_unit_and_single_transaction_settle() -> No
     )
     consumed = replace(approved, status=ApprovalStatus.CONSUMED)
 
+    pg_ledger = PostgresCreditLedger(
+        "postgresql://ast_guard_app:pass@localhost:5432/guard",
+        audit_hmac_key=SecretStr(secrets.token_hex(32)),
+    )
+
     # create + get + decide via fake connections
     create_conn = _FakeApprovalConnection([_row_dict_from_record(pending)])
     created = PostgresApprovalRepository.create_from_connection(create_conn, pending)  # type: ignore[arg-type]
@@ -592,15 +616,42 @@ def test_postgres_approval_repository_unit_and_single_transaction_settle() -> No
     assert loaded == approved
     assert PostgresApprovalRepository.get_from_connection(get_conn, "not-a-uuid") is None  # type: ignore[arg-type]
 
-    decide_conn = _FakeApprovalConnection([_row_dict_from_record(approved)])
+    chain_head = {"evaluated_at": now, "chain_seq": 4, "row_hash": b"\x04" * 32}
+    decide_conn = _FakeApprovalConnection([_row_dict_from_record(approved), chain_head])
     decided = PostgresApprovalRepository.decide_from_connection(
         decide_conn,  # type: ignore[arg-type]
         pending.approval_id,
+        ledger=pg_ledger,
         approver_subject="finops-approver-1",
         approved=True,
         reason="Approved",
     )
     assert decided.status == ApprovalStatus.APPROVED
+    # One transaction (the audit row in a nested one), with the chain lock taken last.
+    assert (decide_conn.tx_started, decide_conn.tx_committed) == (2, 2)
+    assert [sql for sql, _params in decide_conn.cursor_obj.calls] == [
+        PostgresApprovalRepository.DECIDE_APPROVAL_SQL,
+        PostgresCreditLedger.LOCK_AUDIT_CHAIN_SQL,
+        PostgresCreditLedger.SELECT_AUDIT_HEAD_SQL,
+        PostgresCreditLedger.INSERT_AUDIT_LOG_SQL,
+    ]
+    decision_row = decide_conn.cursor_obj.calls[-1][1]
+    assert isinstance(decision_row, dict)
+    assert decision_row["chain_seq"] == 5
+    assert decision_row["trace_id"] == f"approval:{pending.approval_id}"
+    assert decision_row["gross_credit_usd"] is None
+
+    # Without an audit row there is no decision.
+    unaudited_conn = _FakeApprovalConnection([_row_dict_from_record(approved)])
+    with pytest.raises(CreditLedgerError):
+        PostgresApprovalRepository.decide_from_connection(
+            unaudited_conn,  # type: ignore[arg-type]
+            pending.approval_id,
+            ledger=pg_ledger,
+            approver_subject="finops-approver-1",
+            approved=True,
+        )
+    assert (unaudited_conn.tx_committed, unaudited_conn.tx_rolled_back) == (0, 2)
 
     # Conflict mapping when UPDATE returns no row
     conflict_conn = _FakeApprovalConnection(
@@ -636,10 +687,16 @@ def test_postgres_approval_repository_unit_and_single_transaction_settle() -> No
             None,
             {"total_usd": Decimal("0.00")},
             settlement_row,
+            chain_head,
         ]
     )
-    pg_ledger = PostgresCreditLedger("postgresql://ast_guard_app:pass@localhost:5432/guard")
     audit_entry = AuditLogEntry(
+        trace_id="trace-pg-approval",
+        tenant_id="tenant-alpha",
+        principal_subject=pending.requester_subject,
+        account_id=pending.account_id,
+        incident_id=pending.incident_id,
+        billing_period=pending.billing_period,
         scope_id="finops_sla_v1",
         decision_code="human_approval_threshold",
         outcome="allow",
@@ -661,6 +718,7 @@ def test_postgres_approval_repository_unit_and_single_transaction_settle() -> No
         net_credit_usd=Decimal("1000.00"),
         expected_settled_total_usd=Decimal("0.00"),
         trace_id="trace-pg-approval",
+        tenant_id="tenant-alpha",
         principal_subject=pending.requester_subject,
         audit_entry=audit_entry,
     )
@@ -691,6 +749,7 @@ def test_postgres_approval_repository_unit_and_single_transaction_settle() -> No
                 net_credit_usd=Decimal("1000.00"),
                 expected_settled_total_usd=Decimal("0.00"),
                 trace_id="trace-pg-dup",
+                tenant_id="tenant-alpha",
                 principal_subject=pending.requester_subject,
             )
         assert dup_conn.tx_rolled_back == 2
@@ -832,7 +891,10 @@ def test_postgres_open_claim_approval_and_stale_settle_via_fake_connections() ->
 
     # Stale settled total: the consume UPDATE and the settlement roll back together.
     consumed = replace(existing_approved, status=ApprovalStatus.CONSUMED)
-    pg_ledger = PostgresCreditLedger("postgresql://ast_guard_app:pass@localhost:5432/guard")
+    pg_ledger = PostgresCreditLedger(
+        "postgresql://ast_guard_app:pass@localhost:5432/guard",
+        audit_hmac_key=SecretStr(secrets.token_hex(32)),
+    )
     stale_conn = _FakeApprovalConnection(
         [_row_dict_from_record(consumed), None, {"total_usd": Decimal("400.00")}]
     )
@@ -847,6 +909,7 @@ def test_postgres_open_claim_approval_and_stale_settle_via_fake_connections() ->
             net_credit_usd=Decimal("1000.00"),
             expected_settled_total_usd=Decimal("0.00"),
             trace_id="trace-pg-stale",
+            tenant_id="tenant-alpha",
             principal_subject=consumed.requester_subject,
         )
     assert (stale_conn.tx_started, stale_conn.tx_committed, stale_conn.tx_rolled_back) == (2, 0, 2)
@@ -863,6 +926,7 @@ def test_postgres_open_claim_approval_and_stale_settle_via_fake_connections() ->
         net_credit_usd=Decimal("400.00"),
         expected_settled_total_usd=Decimal("0.00"),
         trace_id="trace-rival",
+        tenant_id="tenant-alpha",
         principal_subject="agent-rival",
     )
     mixed_stale_conn = _FakeApprovalConnection([_row_dict_from_record(consumed)])
@@ -877,6 +941,7 @@ def test_postgres_open_claim_approval_and_stale_settle_via_fake_connections() ->
             net_credit_usd=Decimal("1000.00"),
             expected_settled_total_usd=Decimal("0.00"),
             trace_id="trace-mixed-stale",
+            tenant_id="tenant-alpha",
             principal_subject=consumed.requester_subject,
         )
     assert (mixed_stale_conn.tx_committed, mixed_stale_conn.tx_rolled_back) == (0, 1)
@@ -892,6 +957,7 @@ def test_postgres_open_claim_approval_and_stale_settle_via_fake_connections() ->
         net_credit_usd=Decimal("1000.00"),
         expected_settled_total_usd=Decimal("400.00"),
         trace_id="trace-mixed-ok",
+        tenant_id="tenant-alpha",
         principal_subject=consumed.requester_subject,
     )
     assert mixed_settlement.net_credit_usd == Decimal("1000.00")
@@ -1421,7 +1487,7 @@ def test_approver_can_view_the_approval_behind_the_elicitation_url() -> None:
             "billing_period": scenario.period,
             "net_credit_usd": "1000.00",
             "policy_id": "finops_sla_v1",
-            "policy_version": "1.0.0",
+            "policy_version": "1.1.0",
             "requester_subject": "agent-requester",
             "requester_client_id": "client-agent-requester",
             "created_at": created_at.isoformat(),
@@ -1629,6 +1695,7 @@ class _RivalSettlesFirstLedger(InMemoryCreditLedger):
                 net_credit_usd=self._rival_net_credit_usd,
                 expected_settled_total_usd=self.settled_total(account_id, billing_period),
                 trace_id="trace-rival",
+                tenant_id="tenant-alpha",
                 principal_subject="agent-rival",
             )
         return super().settle(**kwargs)  # type: ignore[arg-type]
@@ -1734,4 +1801,5 @@ def test_approved_retry_re_evaluates_on_stale_total_and_fails_closed() -> None:
     assert stale_ledger.settle_calls == 3
     assert record.status == ApprovalStatus.APPROVED
     assert stale_ledger.is_settled("acct_WORK0001", "inc_WORK0001", period) is False
-    assert stale_ledger.audit_rows() == ()
+    # The pause and the approver's decision are recorded; the failed attempts are not.
+    assert [row.outcome for row in stale_ledger.audit_rows()] == ["approval_required", "approved"]
