@@ -9,6 +9,8 @@ An agent that handles refund claims can be talked into a wrong amount, pay the s
 
 It is a reference implementation with demo data, not a product. Read [Known limitations](#known-limitations) before building on it.
 
+To watch it refuse a manipulated agent, clone the repository and run [`bash scripts/demo.sh`](scripts/demo.sh). It needs [uv](https://docs.astral.sh/uv/), `curl`, and `jq`. The agent's calls are scripted; the server and its answers are real.
+
 ## How it works
 
 ```text
